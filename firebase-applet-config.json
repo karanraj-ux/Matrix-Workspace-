@@ -1,11 +1,11 @@
 {
-  "projectId": "",
-  "appId": "",
-  "apiKey": "",
-  "authDomain": "",
-  "storageBucket": "",
-  "messagingSenderId": "",
+  "projectId": "gen-lang-client-0191713093",
+  "appId": "1:402392061430:web:54b5285bb3d399a0a3a3d7",
+  "apiKey": "AIzaSyB4upex88SvSoWpgvZWLQdomZvwNQQwMKE",
+  "authDomain": "gen-lang-client-0191713093.firebaseapp.com",
+  "storageBucket": "gen-lang-client-0191713093.firebasestorage.app",
+  "messagingSenderId": "402392061430",
   "measurementId": "",
-  "oAuthClientId": "",
+  "oAuthClientId": "402392061430-hgd55vcl3i8a1ltem5adacf84d5um7nk.apps.googleusercontent.com",
   "recaptchaSiteKey": ""
 }

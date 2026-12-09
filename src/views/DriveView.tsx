@@ -39,9 +39,9 @@ import {
 } from 'lucide-react';
 import { get, set } from 'idb-keyval';
 import { DriveFile, AccountToken, StorageQuotaInfo } from '../types';
-import { ShardManifest, uploadShardedFile, saveManifestToDrive, downloadShardedFile, deleteShardedFile, verifyShardIntegrity, createMagicShareLink, decodeMagicShareLink, makeManifestChunksPublic, revokeManifestChunksPublic } from '../services/shardingService';
+import { ShardManifest, uploadShardedFile, saveManifestToDrive, downloadShardedFile, downloadShardedFileStream, deleteShardedFile, verifyShardIntegrity, createMagicShareLink, decodeMagicShareLink, makeManifestChunksPublic, revokeManifestChunksPublic } from '../services/shardingService';
 import { getOrGenerateMasterKey, MASTER_KEY_STORAGE_ID } from '../services/cryptoWorkerClient';
-import { fetchAccountQuota } from '../services/multiCloudAdapter';
+import { fetchAccountQuota, ensureDriveShieldVaultFolder } from '../services/multiCloudAdapter';
 import { StandardUploadPickerModal } from '../components/StandardUploadPickerModal';
 import { StandardShareModal } from '../components/StandardShareModal';
 import { MultiShareModal, MultiShareItem } from '../components/MultiShareModal';
@@ -52,6 +52,8 @@ import { P2PTunnelModal } from '../components/P2PTunnelModal';
 import { QuotaRebalanceModal } from '../components/QuotaRebalanceModal';
 import { QuantumLabModal } from '../components/QuantumLabModal';
 import { desktopSync, MountedFolderState } from '../services/desktopSyncService';
+import { AccountPoolBar } from '../components/AccountPoolBar';
+import { MediaStreamerModal } from '../components/MediaStreamerModal';
 import {
   runDriveDoctorScan,
   revokePublicFilePermission,
@@ -75,6 +77,7 @@ interface DriveViewProps {
   initialUploadMode?: 'vault' | 'standard';
   onOpenDoctor?: () => void;
   onOpenP2P?: () => void;
+  onReauthAccount?: (email?: string) => void;
 }
 
 interface StoredManifestRecord {
@@ -97,6 +100,7 @@ export const DriveView: React.FC<DriveViewProps> = (props) => {
     initialUploadMode,
     onOpenDoctor,
     onOpenP2P,
+    onReauthAccount,
   } = props;
   const [activeTab, setActiveTab] = useState<DriveTabType>(
     initialTab === 'vault' ? 'frankenstein' : (initialTab as DriveTabType) || 'all'
@@ -288,6 +292,14 @@ export const DriveView: React.FC<DriveViewProps> = (props) => {
   const [importMagicInput, setImportMagicInput] = useState('');
   const [isImportingMagic, setIsImportingMagic] = useState(false);
 
+  // Remote URL Cloud Ingest State
+  const [remoteUrlInput, setRemoteUrlInput] = useState('');
+  const [isIngestingRemote, setIsIngestingRemote] = useState(false);
+
+  // Remote URL Cloud Ingest State
+  const [remoteUrlInput, setRemoteUrlInput] = useState('');
+  const [isIngestingRemote, setIsIngestingRemote] = useState(false);
+
   // Live Storage Quotas per Account
   const [accountQuotas, setAccountQuotas] = useState<Record<string, StorageQuotaInfo>>({});
   const [isLoadingQuotas, setIsLoadingQuotas] = useState(false);
@@ -361,6 +373,7 @@ export const DriveView: React.FC<DriveViewProps> = (props) => {
   // Quantum Threat Simulator & Lab State
   const [quantumLabOpen, setQuantumLabOpen] = useState(false);
   const [quantumTargetFile, setQuantumTargetFile] = useState<string>('Confidential_Report.pdf');
+  const [streamingRecord, setStreamingRecord] = useState<StoredManifestRecord | null>(null);
 
   // Desktop Mounted Folder State
   const [mountedFolder, setMountedFolder] = useState<MountedFolderState>({
@@ -987,7 +1000,7 @@ export const DriveView: React.FC<DriveViewProps> = (props) => {
     }
   };
 
-  // Handle Manual Magic Link Import
+      // Handle Manual Magic Link Import
   const handleImportMagicLink = () => {
     const trimmed = importMagicInput.trim();
     if (!trimmed) return;
@@ -1011,6 +1024,280 @@ export const DriveView: React.FC<DriveViewProps> = (props) => {
       type: 'success',
       text: `Successfully imported "${decoded.filename}". You can now Reassemble & Download it!`,
     });
+  };
+
+  // Direct-to-Disk Zero-RAM Streaming Download (for 50GB+ files via File System Access API)
+  const handleDirectDiskStreamDownload = async (record: StoredManifestRecord) => {
+    try {
+      setDownloadingId(record.id);
+      setDownloadProgress(0);
+      setDownloadStage('Opening direct-to-disk FileSystemWritableFileStream...');
+      setStatusMessage(null);
+
+      const usedDirectStream = await downloadShardedFileStream(
+        record.manifest,
+        accounts,
+        (p, cur, tot, stage) => {
+          setDownloadProgress(p);
+          if (stage) setDownloadStage(stage);
+        },
+        record.manifest.magicKey
+      );
+
+      if (!usedDirectStream) {
+        // Fallback for browsers without showSaveFilePicker
+        await handleReassembleDownload(record);
+        return;
+      }
+
+      setStatusMessage({
+        type: 'success',
+        text: `Streamed "${record.manifest.filename}" directly to local disk with zero RAM buffering!`,
+      });
+    } catch (e: any) {
+      console.error('Direct disk stream error:', e);
+      setStatusMessage({ type: 'error', text: `Direct disk stream failed: ${e.message}` });
+    } finally {
+      setDownloadingId(null);
+      setDownloadProgress(0);
+      setDownloadStage('');
+    }
+  };
+
+  // Zero-Disk Remote URL Cloud Ingest to Pooled Drive
+  const handleRemoteIngest = async () => {
+    const trimmedUrl = remoteUrlInput.trim();
+    if (!trimmedUrl) return;
+    const targetAccount = activeAccounts.find(a => !a.provider || a.provider === 'google') || activeAccounts[0];
+    if (!targetAccount) {
+      setStatusMessage({ type: 'error', text: 'Connect at least 1 active Google Drive account to ingest remote URLs.' });
+      return;
+    }
+
+    try {
+      setIsIngestingRemote(true);
+      setStatusMessage({ type: 'info', text: `Streaming remote URL directly to ${targetAccount.email} (DriveShield_Vault)...` });
+
+      const folderId = await ensureDriveShieldVaultFolder(targetAccount);
+      const res = await fetch('/api/pool/remote-ingest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          remoteUrl: trimmedUrl,
+          accessToken: targetAccount.accessToken,
+          folderId,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `Ingest failed (${res.status})`);
+      }
+
+      await makeManifestChunksPublic(
+        {
+          version: '2.0',
+          filename: data.filename,
+          mimeType: data.mimeType || 'application/octet-stream',
+          totalSize: data.size || 0,
+          dataChunksCount: 1,
+          parityChunksCount: 0,
+          totalChunks: 1,
+          isEncrypted: false,
+          createdAt: Date.now(),
+          chunks: [
+            {
+              accountId: targetAccount.id,
+              accountEmail: targetAccount.email,
+              provider: 'google',
+              driveFileId: data.fileId,
+              chunkIndex: 0,
+              chunkSizeBytes: data.size || 0,
+            },
+          ],
+        },
+        accounts
+      );
+
+      const newManifest: ShardManifest = {
+        version: '2.0',
+        filename: data.filename,
+        mimeType: data.mimeType || 'application/octet-stream',
+        totalSize: data.size || 0,
+        dataChunksCount: 1,
+        parityChunksCount: 0,
+        totalChunks: 1,
+        isEncrypted: false,
+        createdAt: Date.now(),
+        chunks: [
+          {
+            accountId: targetAccount.id,
+            accountEmail: targetAccount.email,
+            provider: 'google',
+            driveFileId: data.fileId,
+            chunkIndex: 0,
+            chunkSizeBytes: data.size || 0,
+          },
+        ],
+      };
+
+      const newRecord: StoredManifestRecord = {
+        id: data.fileId || Math.random().toString(36).substring(2, 9),
+        manifest: newManifest,
+        sourceAccountEmail: targetAccount.email,
+      };
+
+      const updated = [newRecord, ...shardedRecords];
+      setShardedRecords(updated);
+      await set('matrix_frankenstein_shards', updated);
+      setRemoteUrlInput('');
+      refreshStorageQuotas();
+      setStatusMessage({
+        type: 'success',
+        text: `Ingested "${data.filename}" (${((data.size || 0) / (1024 * 1024)).toFixed(2)} MB) directly into DriveShield_Vault on ${targetAccount.email}!`,
+      });
+    } catch (err: any) {
+      setStatusMessage({ type: 'error', text: `Remote URL ingest failed: ${err.message}` });
+    } finally {
+      setIsIngestingRemote(false);
+    }
+  };
+
+  // Direct-to-Disk Zero-RAM Streaming Download (for 50GB+ files via File System Access API)
+  const handleDirectDiskStreamDownload = async (record: StoredManifestRecord) => {
+    try {
+      setDownloadingId(record.id);
+      setDownloadProgress(0);
+      setDownloadStage('Opening direct-to-disk FileSystemWritableFileStream...');
+      setStatusMessage(null);
+
+      const usedDirectStream = await downloadShardedFileStream(
+        record.manifest,
+        accounts,
+        (p, cur, tot, stage) => {
+          setDownloadProgress(p);
+          if (stage) setDownloadStage(stage);
+        },
+        record.manifest.magicKey
+      );
+
+      if (!usedDirectStream) {
+        // Fallback for browsers without showSaveFilePicker
+        await handleReassembleDownload(record);
+        return;
+      }
+
+      setStatusMessage({
+        type: 'success',
+        text: `Streamed "${record.manifest.filename}" directly to local disk with zero RAM buffering!`,
+      });
+    } catch (e: any) {
+      console.error('Direct disk stream error:', e);
+      setStatusMessage({ type: 'error', text: `Direct disk stream failed: ${e.message}` });
+    } finally {
+      setDownloadingId(null);
+      setDownloadProgress(0);
+      setDownloadStage('');
+    }
+  };
+
+  // Zero-Disk Remote URL Cloud Ingest to Pooled Drive
+  const handleRemoteIngest = async () => {
+    const trimmedUrl = remoteUrlInput.trim();
+    if (!trimmedUrl) return;
+    const targetAccount = activeAccounts.find(a => !a.provider || a.provider === 'google') || activeAccounts[0];
+    if (!targetAccount) {
+      setStatusMessage({ type: 'error', text: 'Connect at least 1 active Google Drive account to ingest remote URLs.' });
+      return;
+    }
+
+    try {
+      setIsIngestingRemote(true);
+      setStatusMessage({ type: 'info', text: `Streaming remote URL directly to ${targetAccount.email} (DriveShield_Vault)...` });
+
+      const folderId = await ensureDriveShieldVaultFolder(targetAccount);
+      const res = await fetch('/api/pool/remote-ingest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          remoteUrl: trimmedUrl,
+          accessToken: targetAccount.accessToken,
+          folderId,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `Ingest failed (${res.status})`);
+      }
+
+      await makeManifestChunksPublic(
+        {
+          version: '2.0',
+          filename: data.filename,
+          mimeType: data.mimeType || 'application/octet-stream',
+          totalSize: data.size || 0,
+          dataChunksCount: 1,
+          parityChunksCount: 0,
+          totalChunks: 1,
+          isEncrypted: false,
+          createdAt: Date.now(),
+          chunks: [
+            {
+              accountId: targetAccount.id,
+              accountEmail: targetAccount.email,
+              provider: 'google',
+              driveFileId: data.fileId,
+              chunkIndex: 0,
+              chunkSizeBytes: data.size || 0,
+            },
+          ],
+        },
+        accounts
+      );
+
+      const newManifest: ShardManifest = {
+        version: '2.0',
+        filename: data.filename,
+        mimeType: data.mimeType || 'application/octet-stream',
+        totalSize: data.size || 0,
+        dataChunksCount: 1,
+        parityChunksCount: 0,
+        totalChunks: 1,
+        isEncrypted: false,
+        createdAt: Date.now(),
+        chunks: [
+          {
+            accountId: targetAccount.id,
+            accountEmail: targetAccount.email,
+            provider: 'google',
+            driveFileId: data.fileId,
+            chunkIndex: 0,
+            chunkSizeBytes: data.size || 0,
+          },
+        ],
+      };
+
+      const newRecord: StoredManifestRecord = {
+        id: data.fileId || Math.random().toString(36).substring(2, 9),
+        manifest: newManifest,
+        sourceAccountEmail: targetAccount.email,
+      };
+
+      const updated = [newRecord, ...shardedRecords];
+      setShardedRecords(updated);
+      await set('matrix_frankenstein_shards', updated);
+      setRemoteUrlInput('');
+      refreshStorageQuotas();
+      setStatusMessage({
+        type: 'success',
+        text: `Ingested "${data.filename}" (${((data.size || 0) / (1024 * 1024)).toFixed(2)} MB) directly into DriveShield_Vault on ${targetAccount.email}!`,
+      });
+    } catch (err: any) {
+      setStatusMessage({ type: 'error', text: `Remote URL ingest failed: ${err.message}` });
+    } finally {
+      setIsIngestingRemote(false);
+    }
   };
 
   // Total Quota Computations
@@ -1340,6 +1627,21 @@ export const DriveView: React.FC<DriveViewProps> = (props) => {
             </div>
           )}
 
+          {/* Unified Multi-Gmail Contribution Pool Bar & Health Pills */}
+          <AccountPoolBar
+            accounts={accounts}
+            activeAccountIds={activeAccountIds}
+            accountQuotas={accountQuotas}
+            onReauthAccount={(acc) => {
+              if (onReauthAccount) {
+                onReauthAccount(acc.email);
+              } else {
+                window.location.href = `/?login_hint=${encodeURIComponent(acc.email)}`;
+              }
+            }}
+            onAddAccount={onReauthAccount ? () => onReauthAccount() : undefined}
+          />
+
           {/* Status Message Banner */}
           {statusMessage && (
             <div
@@ -1500,31 +1802,62 @@ export const DriveView: React.FC<DriveViewProps> = (props) => {
                 </div>
               </div>
 
-              {/* PERSONAL DEVICE-SYNC RESTORATION BOX */}
-              <div className="bg-gradient-to-r from-slate-900 to-indigo-950 text-white rounded-2xl p-5 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-4">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2 text-xs font-bold text-indigo-300">
-                    <Share2 size={14} />
-                    <span>Sync Personal Vault Across Devices</span>
+              {/* PERSONAL DEVICE-SYNC RESTORATION BOX & ZERO-DISK REMOTE URL INGEST */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div className="bg-gradient-to-r from-slate-900 to-indigo-950 text-white rounded-2xl p-5 shadow-sm flex flex-col justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 text-xs font-bold text-indigo-300">
+                      <Share2 size={14} />
+                      <span>Sync Personal Vault Across Devices</span>
+                    </div>
+                    <p className="text-xs text-slate-300">
+                      Paste your personal device-sync link to reconstruct and restore vaulted files on this device.
+                    </p>
                   </div>
-                  <p className="text-xs text-slate-300">
-                    Paste your personal device-sync link to reconstruct and restore vaulted files on this device.
-                  </p>
+                  <div className="flex items-center gap-2 w-full">
+                    <input
+                      type="text"
+                      placeholder="https://...#m=..."
+                      value={importMagicInput}
+                      onChange={e => setImportMagicInput(e.target.value)}
+                      className="px-3 py-1.5 rounded-xl bg-white/10 border border-white/20 text-xs text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-400 flex-1"
+                    />
+                    <button
+                      onClick={handleImportMagicLink}
+                      className="px-3 py-1.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold shrink-0 cursor-pointer"
+                    >
+                      Restore File
+                    </button>
+                  </div>
                 </div>
-                <div className="flex items-center gap-2 w-full sm:w-auto">
-                  <input
-                    type="text"
-                    placeholder="https://...#m=..."
-                    value={importMagicInput}
-                    onChange={e => setImportMagicInput(e.target.value)}
-                    className="px-3 py-1.5 rounded-xl bg-white/10 border border-white/20 text-xs text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-400 w-full sm:w-64"
-                  />
-                  <button
-                    onClick={handleImportMagicLink}
-                    className="px-3 py-1.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold shrink-0 cursor-pointer"
-                  >
-                    Restore File
-                  </button>
+
+                <div className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-sm flex flex-col justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 text-xs font-bold text-emerald-700">
+                      <Globe size={14} />
+                      <span>Zero-Disk Remote URL Cloud Ingest</span>
+                    </div>
+                    <p className="text-xs text-slate-500">
+                      Pipe direct file/video URLs straight into your pooled DriveShield_Vault folder without local disk usage.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 w-full">
+                    <input
+                      type="url"
+                      placeholder="https://example.com/archive-or-video.mp4"
+                      value={remoteUrlInput}
+                      onChange={e => setRemoteUrlInput(e.target.value)}
+                      className="px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500 flex-1"
+                    />
+                    <button
+                      disabled={isIngestingRemote || !remoteUrlInput.trim()}
+                      onClick={handleRemoteIngest}
+                      className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold shrink-0 cursor-pointer flex items-center gap-1.5"
+                    >
+                      {isIngestingRemote ? <Loader2 size={12} className="animate-spin" /> : <ArrowDownCircle size={13} />}
+                      <span>{isIngestingRemote ? 'Piping...' : 'Cloud Ingest'}</span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -1702,8 +2035,27 @@ export const DriveView: React.FC<DriveViewProps> = (props) => {
                             </div>
                           </div>
 
-                          {/* Actions: Primary Download + Instant QR Share + 3-Dots Menu */}
-                          <div className="flex items-center gap-2 shrink-0">
+                          {/* Actions: Primary Download + Direct Disk Stream + Stream Video + Instant QR Share + 3-Dots Menu */}
+                          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                            <button
+                              onClick={() => setStreamingRecord(record)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-semibold transition-colors cursor-pointer shadow-xs whitespace-nowrap"
+                              title="Open Zero-RAM HTTP 206 Cinema Player with instant +10 min skip"
+                            >
+                              <Radio className="w-3.5 h-3.5" />
+                              <span>Cinema Stream</span>
+                            </button>
+
+                            <button
+                              disabled={isDownloadingThis}
+                              onClick={() => handleDirectDiskStreamDownload(record)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition-colors disabled:opacity-50 cursor-pointer shadow-xs whitespace-nowrap"
+                              title="Zero-RAM Direct-to-Disk Repackaging for 50GB+ files (File System Access API)"
+                            >
+                              <HardDrive className="w-3.5 h-3.5 text-emerald-400" />
+                              <span className="hidden sm:inline">Disk Stream</span>
+                            </button>
+
                             <button
                               disabled={isDownloadingThis}
                               onClick={() => handleReassembleDownload(record)}
@@ -2775,6 +3127,13 @@ export const DriveView: React.FC<DriveViewProps> = (props) => {
         isOpen={quantumLabOpen}
         onClose={() => setQuantumLabOpen(false)}
         targetFileName={quantumTargetFile}
+      />
+
+      {/* In-App Media Streamer & Cinema Player Modal */}
+      <MediaStreamerModal
+        isOpen={!!streamingRecord}
+        onClose={() => setStreamingRecord(null)}
+        record={streamingRecord}
       />
     </div>
   );

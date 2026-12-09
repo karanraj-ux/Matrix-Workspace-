@@ -14,6 +14,7 @@ import {
   downloadChunkFromProvider,
   deleteChunkFromProvider,
   fetchAccountQuota,
+  ensureDriveShieldVaultFolder,
 } from './multiCloudAdapter';
 
 export interface ShardChunk {
@@ -107,10 +108,14 @@ export const uploadShardedFile = async (
     },
   ];
 
-  // Dynamic Adaptive Chunk Sizing:
-  // Slices files evenly across all active accounts so RAID-5 stripes and parity blocks reside on separate physical accounts
+  // Dynamic Adaptive & Macro-Sharding Sizing:
+  // Slices files evenly across active accounts; for files >= 100 MB (up to 50 GB+), uses Macro-Shards up to 10 GB per drive
   const minChunkThreshold = 16 * 1024; // 16 KB minimum slice
-  const CHUNK_SIZE = effectiveAccounts.length > 1 && file.size >= minChunkThreshold * 2
+  const MACRO_SHARD_THRESHOLD = 100 * 1024 * 1024; // 100 MB
+  const MAX_SINGLE_DRIVE_SHARD = 10 * 1024 * 1024 * 1024; // 10 GB per shard
+  const CHUNK_SIZE = file.size >= MACRO_SHARD_THRESHOLD
+    ? Math.min(MAX_SINGLE_DRIVE_SHARD, Math.max(32 * 1024 * 1024, Math.ceil(file.size / Math.max(1, effectiveAccounts.length))))
+    : effectiveAccounts.length > 1 && file.size >= minChunkThreshold * 2
     ? Math.min(4 * 1024 * 1024, Math.max(minChunkThreshold, Math.ceil(file.size / effectiveAccounts.length)))
     : 4 * 1024 * 1024;
   const dataChunksCount = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
@@ -357,7 +362,7 @@ export const uploadShardedFile = async (
 };
 
 /**
- * Save the master reconstruction blueprint (manifest) to Google Drive.
+ * Save the master reconstruction blueprint (manifest) to Google Drive inside DriveShield_Vault.
  */
 export const saveManifestToDrive = async (
   manifest: ShardManifest,
@@ -371,6 +376,7 @@ export const saveManifestToDrive = async (
   const manifestName = `${manifest.filename}.frankenstein.json`;
   const jsonContent = JSON.stringify(manifest, null, 2);
   const blob = new Blob([jsonContent], { type: 'application/json' });
+  const vaultFolderId = await ensureDriveShieldVaultFolder(primaryAccount);
 
   const initRes = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable', {
     method: 'POST',
@@ -380,13 +386,15 @@ export const saveManifestToDrive = async (
     },
     body: JSON.stringify({
       name: manifestName,
-      description: `Frankenstein Multi-Cloud Sharded Manifest (v2.0) for ${manifest.filename} (${(
+      ...(vaultFolderId ? { parents: [vaultFolderId] } : {}),
+      description: `DriveShield Multi-Cloud Sharded Manifest (v2.0) for ${manifest.filename} (${(
         manifest.totalSize / (1024 * 1024)
       ).toFixed(2)} MB across ${manifest.totalChunks} chunks${
         manifest.isEncrypted ? ' [AES-256-GCM]' : ''
       }${manifest.parityChunk ? ' [RAID-5 Parity]' : ''})`,
       properties: {
         isFrankensteinManifest: 'true',
+        isolatedVault: 'DriveShield_Vault',
         targetFilename: manifest.filename,
         totalChunks: `${manifest.totalChunks}`,
         version: '2.0',
@@ -762,13 +770,31 @@ export const downloadShardedFileStream = async (
 
     for (let i = 0; i < totalChunks; i++) {
       const chunk = manifest.chunks[i];
-      const acc = accounts.find(a => a.id === chunk.accountId || (chunk.accountEmail && a.email === chunk.accountEmail))
+      const acc = accounts.find(a => !a.isExpired && (a.id === chunk.accountId || (chunk.accountEmail && a.email === chunk.accountEmail)))
         || accounts.find(a => !a.isExpired && (a.provider || 'google') === (chunk.provider || 'google'));
-      if (!acc) throw new Error(`Account missing for chunk ${i + 1}`);
 
-      onProgress((completed / totalChunks) * 100, completed, totalChunks, `Downloading chunk ${i + 1}...`);
+      onProgress(Math.round((completed / totalChunks) * 100), completed, totalChunks, `Streaming chunk ${i + 1}/${totalChunks} directly to disk...`);
       
-      const rawBuf = await downloadChunkFromProvider(acc, chunk.driveFileId, chunk.downloadPath);
+      let rawBuf: ArrayBuffer | null = null;
+      if (acc) {
+        try {
+          rawBuf = await downloadChunkFromProvider(acc, chunk.driveFileId, chunk.downloadPath);
+        } catch (err) {
+          console.warn(`Authenticated stream chunk ${i + 1} failed, attempting public proxy fallback:`, err);
+        }
+      }
+
+      if (!rawBuf && (chunk.provider === 'google' || !chunk.provider)) {
+        const proxyRes = await fetch(`/api/public-chunk?fileId=${encodeURIComponent(chunk.driveFileId)}`);
+        if (proxyRes.ok) {
+          rawBuf = await proxyRes.arrayBuffer();
+        }
+      }
+
+      if (!rawBuf) {
+        throw new Error(`Could not stream chunk ${i + 1} (${chunk.accountEmail || 'drive offline'}). Re-authenticate account or use standard RAID-5 recovery.`);
+      }
+
       let chunkData = rawBuf;
       if (chunk.cryptoMeta?.encrypted && masterKey) {
         chunkData = await decryptChunkWorker(rawBuf, masterKey, chunk.cryptoMeta.iv, chunk.cryptoMeta.salt);
@@ -776,11 +802,11 @@ export const downloadShardedFileStream = async (
       
       await writable.write(chunkData);
       completed++;
-      onProgress((completed / totalChunks) * 100, completed, totalChunks, `Chunk ${i + 1} written to disk`);
+      onProgress(Math.round((completed / totalChunks) * 100), completed, totalChunks, `Chunk ${i + 1}/${totalChunks} flushed to disk`);
     }
     
     await writable.close();
-    onProgress(100, totalChunks, totalChunks, 'Download complete');
+    onProgress(100, totalChunks, totalChunks, 'Direct-to-disk streaming download complete');
     return true;
   } catch (e: any) {
     if (e.name === 'AbortError') return true; // User cancelled

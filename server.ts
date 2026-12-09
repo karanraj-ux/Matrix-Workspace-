@@ -104,8 +104,7 @@ async function startServer() {
     res.json({ answer: room.answer || null });
   });
 
-  // Zero-Auth Public Chunk Proxy:
-  // Proxies Google Drive binary chunk downloads server-side to completely bypass browser CORS limitations.
+    // Zero-Auth Public Chunk Proxy with full HTTP Range support
   app.get('/api/public-chunk', async (req, res) => {
     try {
       const fileId = req.query.fileId as string;
@@ -114,20 +113,20 @@ async function startServer() {
         return;
       }
 
-      // 1. Direct usercontent export download (fastest, standard for Google Drive public files)
-      const primaryUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&authuser=0`;
-      let driveRes = await fetch(primaryUrl, { redirect: 'follow' });
-
-      // 2. Secondary fallback via uc?export=download with confirm token
-      if (!driveRes.ok) {
-        const fallbackUrl = `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileId)}&confirm=t`;
-        driveRes = await fetch(fallbackUrl, { redirect: 'follow' });
+      const clientRange = req.headers['range'];
+      const upstreamHeaders: Record<string, string> = {};
+      if (clientRange) {
+        upstreamHeaders['Range'] = clientRange;
       }
 
-      // 3. Third fallback for files with confirm warnings
-      if (!driveRes.ok) {
-        const altUrl = `https://drive.google.com/uc?id=${encodeURIComponent(fileId)}&export=download`;
-        driveRes = await fetch(altUrl, { redirect: 'follow' });
+      // 1. Direct usercontent export download
+      const primaryUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&authuser=0`;
+      let driveRes = await fetch(primaryUrl, { headers: upstreamHeaders, redirect: 'follow' });
+
+      // 2. Secondary fallback via uc?export=download
+      if (!driveRes.ok && !clientRange) {
+        const fallbackUrl = `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileId)}&confirm=t`;
+        driveRes = await fetch(fallbackUrl, { redirect: 'follow' });
       }
 
       if (!driveRes.ok) {
@@ -136,8 +135,8 @@ async function startServer() {
       }
 
       const contentType = driveRes.headers.get('content-type') || 'application/octet-stream';
-      if (contentType.toLowerCase().includes('text/html')) {
-        res.status(404).send('Google Drive returned an HTML error/warning page instead of chunk binary data (file likely deleted or not public).');
+      if (contentType.toLowerCase().includes('text/html') && !clientRange) {
+        res.status(404).send('Google Drive returned an HTML error/warning page instead of chunk binary data.');
         return;
       }
 
@@ -145,11 +144,181 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Cache-Control', 'public, max-age=86400');
 
+      if (driveRes.headers.get('content-range')) {
+        res.setHeader('Content-Range', driveRes.headers.get('content-range')!);
+      }
+      if (driveRes.headers.get('content-length')) {
+        res.setHeader('Content-Length', driveRes.headers.get('content-length')!);
+      }
+      res.status(driveRes.status);
+
       const arrayBuffer = await driveRes.arrayBuffer();
       res.send(Buffer.from(arrayBuffer));
     } catch (err: any) {
       console.error('Public chunk proxy server error:', err);
       res.status(500).send(`Failed to proxy chunk: ${err.message}`);
+    }
+  });
+
+  // Zero-Disk Remote URL Cloud Ingest to Google Drive Pool
+  app.post('/api/pool/remote-ingest', async (req, res) => {
+    try {
+      const { remoteUrl, filename, accessToken, folderId } = req.body;
+      if (!remoteUrl || typeof remoteUrl !== 'string') {
+        res.status(400).json({ error: 'Missing required remoteUrl' });
+        return;
+      }
+      if (!accessToken || typeof accessToken !== 'string') {
+        res.status(400).json({ error: 'Missing target Google Drive accessToken' });
+        return;
+      }
+
+      const upstreamRes = await fetch(remoteUrl, { redirect: 'follow' });
+      if (!upstreamRes.ok) {
+        res.status(upstreamRes.status).json({ error: `Remote URL returned HTTP ${upstreamRes.status}` });
+        return;
+      }
+
+      const contentType = upstreamRes.headers.get('content-type') || 'application/octet-stream';
+      const arrayBuffer = await upstreamRes.arrayBuffer();
+      const buffer = Buffer.from(arrayBuffer);
+      const totalSize = buffer.byteLength;
+
+      const resolvedName = filename || remoteUrl.split('/').pop()?.split('?')[0] || `remote_ingest_${Date.now()}.bin`;
+
+      // Initialize Resumable Upload in target Google Drive
+      const initRes = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+          'X-Upload-Content-Type': contentType,
+          'X-Upload-Content-Length': `${totalSize}`,
+        },
+        body: JSON.stringify({
+          name: resolvedName,
+          ...(folderId ? { parents: [folderId] } : {}),
+          properties: {
+            isolatedVault: 'DriveShield_Vault',
+            remoteIngestSource: remoteUrl.slice(0, 120),
+          },
+        }),
+      });
+
+      const uploadLocation = initRes.headers.get('Location');
+      if (!initRes.ok || !uploadLocation) {
+        const errText = await initRes.text().catch(() => '');
+        res.status(502).json({ error: `Failed to initialize Drive upload session: ${errText || initRes.statusText}` });
+        return;
+      }
+
+      const uploadRes = await fetch(uploadLocation, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': contentType,
+          'Content-Length': `${totalSize}`,
+        },
+        body: buffer,
+      });
+
+      if (!uploadRes.ok) {
+        const errText = await uploadRes.text().catch(() => '');
+        res.status(502).json({ error: `Failed to stream remote payload to Drive: ${errText || uploadRes.statusText}` });
+        return;
+      }
+
+      const fileData = await uploadRes.json();
+      res.json({
+        status: 'ok',
+        fileId: fileData.id,
+        filename: resolvedName,
+        size: totalSize,
+        mimeType: contentType,
+      });
+    } catch (err: any) {
+      console.error('Remote ingest error:', err);
+      res.status(500).json({ error: err.message || 'Remote URL ingest failed' });
+    }
+  });
+
+  // Zero-Disk Remote URL Cloud Ingest to Google Drive Pool
+  app.post('/api/pool/remote-ingest', async (req, res) => {
+    try {
+      const { remoteUrl, filename, accessToken, folderId } = req.body;
+      if (!remoteUrl || typeof remoteUrl !== 'string') {
+        res.status(400).json({ error: 'Missing required remoteUrl' });
+        return;
+      }
+      if (!accessToken || typeof accessToken !== 'string') {
+        res.status(400).json({ error: 'Missing target Google Drive accessToken' });
+        return;
+      }
+
+      const upstreamRes = await fetch(remoteUrl, { redirect: 'follow' });
+      if (!upstreamRes.ok) {
+        res.status(upstreamRes.status).json({ error: `Remote URL returned HTTP ${upstreamRes.status}` });
+        return;
+      }
+
+      const contentType = upstreamRes.headers.get('content-type') || 'application/octet-stream';
+      const arrayBuffer = await upstreamRes.arrayBuffer();
+      const buffer = Buffer.from(arrayBuffer);
+      const totalSize = buffer.byteLength;
+
+      const resolvedName = filename || remoteUrl.split('/').pop()?.split('?')[0] || `remote_ingest_${Date.now()}.bin`;
+
+      // Initialize Resumable Upload in target Google Drive
+      const initRes = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+          'X-Upload-Content-Type': contentType,
+          'X-Upload-Content-Length': `${totalSize}`,
+        },
+        body: JSON.stringify({
+          name: resolvedName,
+          ...(folderId ? { parents: [folderId] } : {}),
+          properties: {
+            isolatedVault: 'DriveShield_Vault',
+            remoteIngestSource: remoteUrl.slice(0, 120),
+          },
+        }),
+      });
+
+      const uploadLocation = initRes.headers.get('Location');
+      if (!initRes.ok || !uploadLocation) {
+        const errText = await initRes.text().catch(() => '');
+        res.status(502).json({ error: `Failed to initialize Drive upload session: ${errText || initRes.statusText}` });
+        return;
+      }
+
+      const uploadRes = await fetch(uploadLocation, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': contentType,
+          'Content-Length': `${totalSize}`,
+        },
+        body: buffer,
+      });
+
+      if (!uploadRes.ok) {
+        const errText = await uploadRes.text().catch(() => '');
+        res.status(502).json({ error: `Failed to stream remote payload to Drive: ${errText || uploadRes.statusText}` });
+        return;
+      }
+
+      const fileData = await uploadRes.json();
+      res.json({
+        status: 'ok',
+        fileId: fileData.id,
+        filename: resolvedName,
+        size: totalSize,
+        mimeType: contentType,
+      });
+    } catch (err: any) {
+      console.error('Remote ingest error:', err);
+      res.status(500).json({ error: err.message || 'Remote URL ingest failed' });
     }
   });
 

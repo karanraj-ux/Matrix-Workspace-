@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { Shield, Key, Lock, Cloud, Plus, Trash2 } from 'lucide-react';
+import { Shield, Key, Lock, Cloud, Plus, Trash2, Copy, Check, Sparkles } from 'lucide-react';
 import { AccountToken } from '../types';
 import { ConnectMultiCloudModal } from '../components/ConnectMultiCloudModal';
+import firebaseConfig from '../../firebase-applet-config.json';
 
 interface SettingsViewProps {
   isByokMode: boolean;
@@ -30,6 +31,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   // Multi-Cloud BYOK Keys in localStorage
   const [onedriveClientId, setOnedriveClientId] = useState(() => localStorage.getItem('matrix_onedrive_client_id') || '');
   const [dropboxClientId, setDropboxClientId] = useState(() => localStorage.getItem('matrix_dropbox_client_id') || '');
+  const [copiedDefaultId, setCopiedDefaultId] = useState(false);
 
   return (
     <div className="flex-1 h-full bg-[#F8FAFC] text-slate-800 flex flex-col font-sans overflow-y-auto">
@@ -172,7 +174,47 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             {isByokMode && (
               <div className="pt-4 border-t border-slate-200 space-y-4">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Google OAuth Client ID</label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-semibold text-slate-700">Google OAuth Client ID</label>
+                    {firebaseConfig?.oAuthClientId && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCustomClientId(firebaseConfig.oAuthClientId);
+                          }}
+                          className="text-[11px] font-semibold text-blue-600 hover:text-blue-800 hover:underline cursor-pointer flex items-center gap-1"
+                        >
+                          <Sparkles size={11} /> Use Project Client ID
+                        </button>
+                        <span className="text-slate-300">•</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard.writeText(firebaseConfig.oAuthClientId);
+                            setCopiedDefaultId(true);
+                            setTimeout(() => setCopiedDefaultId(false), 2000);
+                          }}
+                          className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 cursor-pointer flex items-center gap-1"
+                        >
+                          {copiedDefaultId ? <Check size={11} className="text-emerald-600" /> : <Copy size={11} />}
+                          <span>{copiedDefaultId ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {firebaseConfig?.oAuthClientId && (
+                    <div className="mb-2 p-2.5 rounded-xl bg-blue-50/70 border border-blue-200/80 text-[11px] text-blue-900 flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="font-bold">Project OAuth Client ID ({firebaseConfig.projectId || 'Karan Raj\'s Apps'}):</span>
+                        <div className="font-mono text-[10px] text-blue-800 truncate select-all mt-0.5">
+                          {firebaseConfig.oAuthClientId}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   <input
                     type="text"
                     value={customClientId}
@@ -183,8 +225,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div className="text-[11px] text-slate-500 flex items-center flex-wrap gap-1.5 mt-1.5">
                     <span>Google Scopes:</span>
                     <code className="bg-slate-200 text-slate-700 px-1.5 py-0.5 rounded text-[10px]">drive</code>
-                    <code className="bg-slate-200 text-slate-700 px-1.5 py-0.5 rounded text-[10px]">gmail.send</code>
-                    <code className="bg-slate-200 text-slate-700 px-1.5 py-0.5 rounded text-[10px]">gmail.modify</code>
+                    <code className="bg-slate-200 text-slate-700 px-1.5 py-0.5 rounded text-[10px]">drive.appdata</code>
                   </div>
                 </div>
 

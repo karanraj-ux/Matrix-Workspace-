@@ -118,6 +118,52 @@ export const ensureValidToken = async (account: AccountToken): Promise<string> =
 // 1. GOOGLE DRIVE ADAPTER
 // ==========================================
 
+const vaultFolderCache = new Map<string, string>();
+
+export const ensureDriveShieldVaultFolder = async (account: AccountToken): Promise<string | undefined> => {
+  if (vaultFolderCache.has(account.id)) {
+    return vaultFolderCache.get(account.id);
+  }
+  try {
+    const q = encodeURIComponent("name = 'DriveShield_Vault' and mimeType = 'application/vnd.google-apps.folder' and trashed = false");
+    const searchRes = await fetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=1`, {
+      headers: { Authorization: `Bearer ${account.accessToken}` },
+    });
+    if (searchRes.ok) {
+      const searchData = await searchRes.json();
+      if (searchData.files && searchData.files.length > 0) {
+        const folderId = searchData.files[0].id;
+        vaultFolderCache.set(account.id, folderId);
+        return folderId;
+      }
+    }
+
+    const createRes = await fetch('https://www.googleapis.com/drive/v3/files', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${account.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'DriveShield_Vault',
+        mimeType: 'application/vnd.google-apps.folder',
+        description: 'Isolated multi-cloud storage vault managed by DriveShield Router',
+      }),
+    });
+
+    if (createRes.ok) {
+      const folderData = await createRes.json();
+      if (folderData.id) {
+        vaultFolderCache.set(account.id, folderData.id);
+        return folderData.id;
+      }
+    }
+  } catch (err) {
+    console.warn(`Could not ensure DriveShield_Vault folder for ${account.email}:`, err);
+  }
+  return undefined;
+};
+
 class GoogleDriveAdapter implements ICloudFileAdapter {
   readonly provider: CloudProvider = 'google';
 
@@ -130,6 +176,8 @@ class GoogleDriveAdapter implements ICloudFileAdapter {
       : new Blob([chunkData], { type: options.mimeType || 'application/octet-stream' });
     const totalSize = blob.size;
 
+    const vaultFolderId = isShardedPart ? await ensureDriveShieldVaultFolder(account) : undefined;
+
     // Resumable upload initialization
     const initRes = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable', {
       method: 'POST',
@@ -141,8 +189,10 @@ class GoogleDriveAdapter implements ICloudFileAdapter {
       },
       body: JSON.stringify({
         name: chunkName,
+        ...(vaultFolderId ? { parents: [vaultFolderId] } : {}),
         properties: {
           isFrankensteinShard: isShardedPart ? 'true' : 'false',
+          isolatedVault: 'DriveShield_Vault',
         },
       }),
       signal,
@@ -326,7 +376,7 @@ class OneDriveAdapter implements ICloudFileAdapter {
 
     // Small file threshold: 4 MiB
     if (totalSize < 4 * 1024 * 1024) {
-      const endpoint = `https://graph.microsoft.com/v1.0/me/drive/root:/Frankenstein/${encodeURIComponent(
+      const endpoint = `https://graph.microsoft.com/v1.0/me/drive/root:/DriveShield_Vault/${encodeURIComponent(
         chunkName
       )}:/content`;
 
@@ -349,7 +399,7 @@ class OneDriveAdapter implements ICloudFileAdapter {
     // Large files: Microsoft Graph Resumable Upload Session
     // Fragment sizes MUST be multiples of 320 KiB (327,680 bytes)
     const sessionRes = await fetch(
-      `https://graph.microsoft.com/v1.0/me/drive/root:/Frankenstein/${encodeURIComponent(chunkName)}:/createUploadSession`,
+      `https://graph.microsoft.com/v1.0/me/drive/root:/DriveShield_Vault/${encodeURIComponent(chunkName)}:/createUploadSession`,
       {
         method: 'POST',
         headers: {
@@ -516,7 +566,7 @@ class DropboxAdapter implements ICloudFileAdapter {
         headers: {
           Authorization: `Bearer ${account.accessToken}`,
           'Dropbox-API-Arg': JSON.stringify({
-            path: `/Frankenstein/${chunkName}`,
+            path: `/DriveShield_Vault/${chunkName}`,
             mode: 'overwrite',
             autorename: false,
             mute: true,
@@ -588,7 +638,7 @@ class DropboxAdapter implements ICloudFileAdapter {
         'Dropbox-API-Arg': JSON.stringify({
           cursor: { session_id: sessionId, offset },
           commit: {
-            path: `/Frankenstein/${chunkName}`,
+            path: `/DriveShield_Vault/${chunkName}`,
             mode: 'overwrite',
             autorename: false,
             mute: true,

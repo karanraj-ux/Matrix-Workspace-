@@ -9,7 +9,7 @@ const app = hasFirebaseConfig
 export const auth = app ? getAuth(app) : null;
 
 const provider = new GoogleAuthProvider();
-provider.addScope('https://www.googleapis.com/auth/drive');
+provider.addScope('https://www.googleapis.com/auth/drive.file');
 provider.addScope('https://www.googleapis.com/auth/drive.appdata');
 
 let isSigningIn = false;
@@ -21,17 +21,15 @@ export const initAuth = (onAuthChange: (user: User | null) => void) => {
   });
 };
 
-export const googleSignIn = async (forceSelectAccount = false) => {
+export const googleSignIn = async (forceSelectAccount = false, loginHint?: string) => {
   if (!auth) {
     throw new Error('Firebase Auth is not configured. Please use BYOK mode with your Google OAuth Client ID.');
   }
   try {
     isSigningIn = true;
-    if (forceSelectAccount) {
-      provider.setCustomParameters({ prompt: 'consent select_account' });
-    } else {
-      provider.setCustomParameters({ prompt: 'consent' });
-    }
+    const params: Record<string, string> = { prompt: forceSelectAccount ? 'consent select_account' : 'consent' };
+    if (loginHint) params['login_hint'] = loginHint;
+    provider.setCustomParameters(params);
     const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {

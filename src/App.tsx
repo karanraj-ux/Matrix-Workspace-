@@ -35,6 +35,7 @@ import { PublicMagicDownloadModal } from './components/PublicMagicDownloadModal'
 import { CommandPalette } from './components/CommandPalette';
 import { ShardManifest } from './services/shardingService';
 import { quotaRebalancer } from './services/quotaRebalancerDaemon';
+import firebaseConfig from '../firebase-applet-config.json';
 
 export default function App() {
   const {
@@ -85,25 +86,30 @@ export default function App() {
   const [aggregatedFiles, setAggregatedFiles] = useState<DriveFile[]>([]);
   const [isLoadingStreams, setIsLoadingStreams] = useState(false);
 
-  // Helper to pre-initialize GSI Token Client synchronously with Drive-only scopes (No Gmail)
-  const setupGsiClient = (clientId: string) => {
+  // Helper to pre-initialize GSI Token Client synchronously with non-restricted Drive scopes
+  const setupGsiClient = (clientId: string, loginHint?: string) => {
     if (!clientId || typeof window === 'undefined' || !(window as any).google?.accounts?.oauth2) {
       return;
     }
     try {
-      preInitializedTokenClientRef.current = (window as any).google.accounts.oauth2.initTokenClient({
+      const config: any = {
         client_id: clientId.trim(),
-        scope: 'email profile openid https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.appdata',
+        scope: 'email profile openid https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.appdata',
         prompt: 'consent select_account',
         callback: handleAuthCallback,
-      });
+      };
+      if (loginHint) {
+        config.hint = loginHint;
+        config.login_hint = loginHint;
+      }
+      preInitializedTokenClientRef.current = (window as any).google.accounts.oauth2.initTokenClient(config);
     } catch (e) {
       console.warn('GSI pre-initialization notice:', e);
     }
   };
 
   useEffect(() => {
-    let resolvedClientId = customClientId?.trim() || '';
+    let resolvedClientId = customClientId?.trim() || firebaseConfig?.oAuthClientId?.trim() || '';
 
     if (
       typeof window !== 'undefined' &&
@@ -332,17 +338,17 @@ export default function App() {
     }
   };
 
-  const handleLogin = (forceSelect = false) => {
+  const handleLogin = (forceSelect = false, loginHint?: string) => {
     try {
       setIsAddingAccount(true);
       setAuthConnectingStage('Waiting for account confirmation...');
 
-      if (preInitializedTokenClientRef.current) {
+      if (preInitializedTokenClientRef.current && !loginHint) {
         preInitializedTokenClientRef.current.requestAccessToken();
         return;
       }
 
-      let effectiveClientId = customClientId?.trim();
+      let effectiveClientId = customClientId?.trim() || firebaseConfig?.oAuthClientId?.trim();
       const currentHash = pendingMagicHash || (typeof window !== 'undefined' ? window.location.hash : '');
       if (!effectiveClientId && currentHash.includes('magic=')) {
         try {
@@ -368,7 +374,7 @@ export default function App() {
         return;
       }
 
-      triggerGsiLogin(effectiveClientId);
+      triggerGsiLogin(effectiveClientId, loginHint);
     } catch (error) {
       console.error(error);
       setIsAddingAccount(false);
@@ -376,9 +382,9 @@ export default function App() {
     }
   };
 
-  const triggerGsiLogin = (clientIdToUse?: string) => {
+  const triggerGsiLogin = (clientIdToUse?: string, loginHint?: string) => {
     try {
-      const activeCId = (clientIdToUse || customClientId)?.trim();
+      const activeCId = (clientIdToUse || customClientId)?.trim() || firebaseConfig?.oAuthClientId?.trim();
       if (!activeCId) {
         setCurrentView('settings');
         setIsAddingAccount(false);
@@ -388,12 +394,18 @@ export default function App() {
 
       setAuthConnectingStage('Waiting for account confirmation...');
 
-      const client = (window as any).google.accounts.oauth2.initTokenClient({
+      const config: any = {
         client_id: activeCId,
-        scope: 'email profile openid https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.appdata',
-        prompt: 'consent select_account',
+        scope: 'email profile openid https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.appdata',
+        prompt: loginHint ? 'consent' : 'consent select_account',
         callback: handleAuthCallback,
-      });
+      };
+      if (loginHint) {
+        config.hint = loginHint;
+        config.login_hint = loginHint;
+      }
+
+      const client = (window as any).google.accounts.oauth2.initTokenClient(config);
       preInitializedTokenClientRef.current = client;
       client.requestAccessToken();
     } catch (e) {
@@ -649,6 +661,7 @@ export default function App() {
                       initialUploadMode="standard"
                       onOpenDoctor={() => setCurrentView('doctor')}
                       onOpenP2P={() => setCurrentView('p2p')}
+                      onReauthAccount={(email) => handleLogin(false, email)}
                     />
                   </div>
                 )}
@@ -667,6 +680,7 @@ export default function App() {
                       initialUploadMode="vault"
                       onOpenDoctor={() => setCurrentView('doctor')}
                       onOpenP2P={() => setCurrentView('p2p')}
+                      onReauthAccount={(email) => handleLogin(false, email)}
                     />
                   </div>
                 )}
@@ -685,6 +699,7 @@ export default function App() {
                       initialUploadMode="standard"
                       onOpenDoctor={() => setCurrentView('drive')}
                       onOpenP2P={() => setCurrentView('p2p')}
+                      onReauthAccount={(email) => handleLogin(false, email)}
                     />
                   </div>
                 )}

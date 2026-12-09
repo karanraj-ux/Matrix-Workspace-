@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { get, set, clear } from 'idb-keyval';
 import { AccountToken } from '../types';
+import firebaseConfig from '../../firebase-applet-config.json';
 
 export function useAccountPersistence() {
   const [isInitializing, setIsInitializing] = useState(true);
@@ -9,7 +10,7 @@ export function useAccountPersistence() {
   const [accounts, setAccounts] = useState<AccountToken[]>([]);
   const [activeAccountIds, setActiveAccountIds] = useState<Set<string>>(new Set());
   
-  const [customClientId, setCustomClientId] = useState('');
+  const [customClientId, setCustomClientId] = useState(firebaseConfig?.oAuthClientId || '');
   const [isByokMode, setIsByokMode] = useState(false);
 
   useEffect(() => {
@@ -25,6 +26,8 @@ export function useAccountPersistence() {
         if (storedByokId) {
           setCustomClientId(storedByokId);
           setIsByokMode(true);
+        } else if (firebaseConfig?.oAuthClientId) {
+          setCustomClientId(firebaseConfig.oAuthClientId);
         }
 
         if (storedAccounts && Array.isArray(storedAccounts) && storedAccounts.length > 0) {
