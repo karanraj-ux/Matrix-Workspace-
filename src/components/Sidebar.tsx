@@ -279,6 +279,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <LogOut size={13} />
             <span>Sign Out & Purge Tokens</span>
           </button>
+
+          <div className="flex items-center justify-center gap-2 text-[11px] text-slate-400">
+            <a href="/privacy" target="_blank" rel="noopener noreferrer" className="hover:text-slate-600 transition-colors">
+              Privacy Policy
+            </a>
+            <span>·</span>
+            <a href="/terms" target="_blank" rel="noopener noreferrer" className="hover:text-slate-600 transition-colors">
+              Terms of Service
+            </a>
+          </div>
         </div>
       </div>
     </>

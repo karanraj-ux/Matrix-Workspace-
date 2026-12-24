@@ -224,7 +224,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   />
                   <div className="text-[11px] text-slate-500 flex items-center flex-wrap gap-1.5 mt-1.5">
                     <span>Google Scopes:</span>
-                    <code className="bg-slate-200 text-slate-700 px-1.5 py-0.5 rounded text-[10px]">drive</code>
+                    <code className="bg-slate-200 text-slate-700 px-1.5 py-0.5 rounded text-[10px]">drive.file</code>
                     <code className="bg-slate-200 text-slate-700 px-1.5 py-0.5 rounded text-[10px]">drive.appdata</code>
                   </div>
                 </div>

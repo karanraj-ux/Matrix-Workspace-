@@ -193,37 +193,50 @@ export const uploadShardedFile = async (
   // Account allocation tracker to place parity block on the least-burdened alternative account
   const accountChunkCounts: Record<string, number> = {};
 
-  // 2. Read, encrypt, and stripe all data chunks with Heterogeneous Provider Distribution
+  // 2. Read, encrypt (for micro-shards), and stripe all data chunks with Heterogeneous Provider Distribution
+  // Shards > 64 MB stream directly from disk via lazy Blob slices so 50 GB+ uploads never exhaust browser RAM.
+  const MAX_IN_MEMORY_SHARD_BYTES = 64 * 1024 * 1024; // 64 MB RAM ceiling per shard
+  const usesStreamingMacroShards = CHUNK_SIZE > MAX_IN_MEMORY_SHARD_BYTES;
+  const effectiveEncryption = enableEncryption && !usesStreamingMacroShards;
+  const effectiveParity = enableParity && !usesStreamingMacroShards;
+  const totalEffectiveSteps = dataChunksCount + (effectiveParity ? 1 : 0);
+
   for (let i = 0; i < dataChunksCount; i++) {
     const start = i * CHUNK_SIZE;
     const end = Math.min(start + CHUNK_SIZE, file.size);
     const sliceBlob = file.slice(start, end);
-    const sliceBuffer = await sliceBlob.arrayBuffer();
-
-    if (enableParity) {
-      rawChunkBuffers.push(sliceBuffer.slice(0));
-    }
 
     let payloadBlob: Blob;
     let cryptoMeta: ShardChunk['cryptoMeta'] = undefined;
 
-    if (enableEncryption) {
-      onProgress(
-        Math.round((i / totalSteps) * 100),
-        i + 1,
-        totalSteps,
-        `Encrypting chunk ${i + 1} with AES-GCM (256-bit)...`
-      );
-
-      const encResult = await encryptChunkWorker(sliceBuffer, masterKey);
-      payloadBlob = new Blob([encResult.encryptedBuffer], { type: 'application/octet-stream' });
-      cryptoMeta = {
-        iv: encResult.iv,
-        salt: encResult.salt,
-        encrypted: true,
-      };
+    if (usesStreamingMacroShards || (!effectiveEncryption && !effectiveParity)) {
+      // Zero-RAM path: pass lazy Blob slice directly to resumable uploader (1 MB sub-slices)
+      payloadBlob = sliceBlob;
     } else {
-      payloadBlob = new Blob([sliceBuffer], { type: 'application/octet-stream' });
+      const sliceBuffer = await sliceBlob.arrayBuffer();
+
+      if (effectiveParity) {
+        rawChunkBuffers.push(sliceBuffer.slice(0));
+      }
+
+      if (effectiveEncryption) {
+        onProgress(
+          Math.round((i / totalEffectiveSteps) * 100),
+          i + 1,
+          totalEffectiveSteps,
+          `Encrypting chunk ${i + 1} with AES-GCM (256-bit)...`
+        );
+
+        const encResult = await encryptChunkWorker(sliceBuffer, masterKey);
+        payloadBlob = new Blob([encResult.encryptedBuffer], { type: 'application/octet-stream' });
+        cryptoMeta = {
+          iv: encResult.iv,
+          salt: encResult.salt,
+          encrypted: true,
+        };
+      } else {
+        payloadBlob = new Blob([sliceBuffer], { type: 'application/octet-stream' });
+      }
     }
 
     // Heterogeneous assignment: Distribute sequentially across alternating accounts & providers
@@ -232,10 +245,12 @@ export const uploadShardedFile = async (
     accountChunkCounts[targetAccount.id] = (accountChunkCounts[targetAccount.id] || 0) + 1;
 
     onProgress(
-      Math.round(((i + 0.5) / totalSteps) * 100),
+      Math.round(((i + 0.5) / totalEffectiveSteps) * 100),
       i + 1,
-      totalSteps,
-      `Uploading chunk ${i + 1} to ${targetAccount.email} (${targetProvider.toUpperCase()})...`
+      totalEffectiveSteps,
+      usesStreamingMacroShards
+        ? `Streaming macro-shard ${i + 1}/${dataChunksCount} (${(sliceBlob.size / (1024 * 1024)).toFixed(0)} MB) to ${targetAccount.email}...`
+        : `Uploading chunk ${i + 1} to ${targetAccount.email} (${targetProvider.toUpperCase()})...`
     );
 
     const chunkName = `${file.name}.frankenstein.part${i}`;
@@ -264,9 +279,9 @@ export const uploadShardedFile = async (
       });
 
       onProgress(
-        Math.round(((i + 1) / totalSteps) * 100),
+        Math.round(((i + 1) / totalEffectiveSteps) * 100),
         i + 1,
-        totalSteps,
+        totalEffectiveSteps,
         `Chunk ${i + 1} verified on ${targetProvider.toUpperCase()}.`
       );
     } catch (uploadError: any) {
@@ -277,11 +292,11 @@ export const uploadShardedFile = async (
   // 3. Compute and upload RAID-5 Parity Block across alternative provider for multi-cloud redundancy
   let parityChunkInfo: ShardChunk | undefined = undefined;
 
-  if (enableParity && rawChunkBuffers.length > 0) {
+  if (effectiveParity && rawChunkBuffers.length > 0) {
     onProgress(
-      Math.round((dataChunksCount / totalSteps) * 100),
-      totalSteps,
-      totalSteps,
+      Math.round((dataChunksCount / totalEffectiveSteps) * 100),
+      totalEffectiveSteps,
+      totalEffectiveSteps,
       'Computing RAID-5 XOR fault-tolerance parity block in Web Worker...'
     );
 
@@ -291,7 +306,7 @@ export const uploadShardedFile = async (
     let parityBlob: Blob;
     let parityCryptoMeta: ShardChunk['cryptoMeta'] = undefined;
 
-    if (enableEncryption) {
+    if (effectiveEncryption) {
       const encParity = await encryptChunkWorker(parityBuffer, masterKey);
       parityBlob = new Blob([encParity.encryptedBuffer], { type: 'application/octet-stream' });
       parityCryptoMeta = {
@@ -305,14 +320,13 @@ export const uploadShardedFile = async (
 
     // Allocate parity chunk to maximize account and provider divergence
     // Find account with lowest chunk allocation to ensure true heterogeneous fault tolerance
-    let minAllocatedAccount = targetProviderForParity(heterogeneousAccounts, accountChunkCounts);
-    const parityAccount = minAllocatedAccount;
+    const parityAccount = targetProviderForParity(heterogeneousAccounts, accountChunkCounts);
     const parityProvider = parityAccount.provider || 'google';
 
     onProgress(
       95,
-      totalSteps,
-      totalSteps,
+      totalEffectiveSteps,
+      totalEffectiveSteps,
       `Writing RAID-5 Parity Block to ${parityAccount.email} (${parityProvider.toUpperCase()})...`
     );
 
@@ -344,7 +358,7 @@ export const uploadShardedFile = async (
     }
   }
 
-  onProgress(100, totalSteps, totalSteps, 'Multi-cloud RAID-5 sharding verified.');
+  onProgress(100, totalEffectiveSteps, totalEffectiveSteps, usesStreamingMacroShards ? 'Zero-RAM macro-sharding verified.' : 'Multi-cloud RAID-5 sharding verified.');
 
   return {
     version: '2.0',
@@ -352,9 +366,9 @@ export const uploadShardedFile = async (
     mimeType: file.type || 'application/octet-stream',
     totalSize: file.size,
     dataChunksCount,
-    parityChunksCount: enableParity ? 1 : 0,
-    totalChunks: totalSteps,
-    isEncrypted: enableEncryption,
+    parityChunksCount: effectiveParity ? 1 : 0,
+    totalChunks: totalEffectiveSteps,
+    isEncrypted: effectiveEncryption,
     createdAt: Date.now(),
     chunks: chunksInfo,
     parityChunk: parityChunkInfo,

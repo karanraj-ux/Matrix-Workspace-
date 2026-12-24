@@ -296,10 +296,6 @@ export const DriveView: React.FC<DriveViewProps> = (props) => {
   const [remoteUrlInput, setRemoteUrlInput] = useState('');
   const [isIngestingRemote, setIsIngestingRemote] = useState(false);
 
-  // Remote URL Cloud Ingest State
-  const [remoteUrlInput, setRemoteUrlInput] = useState('');
-  const [isIngestingRemote, setIsIngestingRemote] = useState(false);
-
   // Live Storage Quotas per Account
   const [accountQuotas, setAccountQuotas] = useState<Record<string, StorageQuotaInfo>>({});
   const [isLoadingQuotas, setIsLoadingQuotas] = useState(false);
@@ -1094,31 +1090,6 @@ export const DriveView: React.FC<DriveViewProps> = (props) => {
         throw new Error(data.error || `Ingest failed (${res.status})`);
       }
 
-      await makeManifestChunksPublic(
-        {
-          version: '2.0',
-          filename: data.filename,
-          mimeType: data.mimeType || 'application/octet-stream',
-          totalSize: data.size || 0,
-          dataChunksCount: 1,
-          parityChunksCount: 0,
-          totalChunks: 1,
-          isEncrypted: false,
-          createdAt: Date.now(),
-          chunks: [
-            {
-              accountId: targetAccount.id,
-              accountEmail: targetAccount.email,
-              provider: 'google',
-              driveFileId: data.fileId,
-              chunkIndex: 0,
-              chunkSizeBytes: data.size || 0,
-            },
-          ],
-        },
-        accounts
-      );
-
       const newManifest: ShardManifest = {
         version: '2.0',
         filename: data.filename,
@@ -1141,142 +1112,7 @@ export const DriveView: React.FC<DriveViewProps> = (props) => {
         ],
       };
 
-      const newRecord: StoredManifestRecord = {
-        id: data.fileId || Math.random().toString(36).substring(2, 9),
-        manifest: newManifest,
-        sourceAccountEmail: targetAccount.email,
-      };
-
-      const updated = [newRecord, ...shardedRecords];
-      setShardedRecords(updated);
-      await set('matrix_frankenstein_shards', updated);
-      setRemoteUrlInput('');
-      refreshStorageQuotas();
-      setStatusMessage({
-        type: 'success',
-        text: `Ingested "${data.filename}" (${((data.size || 0) / (1024 * 1024)).toFixed(2)} MB) directly into DriveShield_Vault on ${targetAccount.email}!`,
-      });
-    } catch (err: any) {
-      setStatusMessage({ type: 'error', text: `Remote URL ingest failed: ${err.message}` });
-    } finally {
-      setIsIngestingRemote(false);
-    }
-  };
-
-  // Direct-to-Disk Zero-RAM Streaming Download (for 50GB+ files via File System Access API)
-  const handleDirectDiskStreamDownload = async (record: StoredManifestRecord) => {
-    try {
-      setDownloadingId(record.id);
-      setDownloadProgress(0);
-      setDownloadStage('Opening direct-to-disk FileSystemWritableFileStream...');
-      setStatusMessage(null);
-
-      const usedDirectStream = await downloadShardedFileStream(
-        record.manifest,
-        accounts,
-        (p, cur, tot, stage) => {
-          setDownloadProgress(p);
-          if (stage) setDownloadStage(stage);
-        },
-        record.manifest.magicKey
-      );
-
-      if (!usedDirectStream) {
-        // Fallback for browsers without showSaveFilePicker
-        await handleReassembleDownload(record);
-        return;
-      }
-
-      setStatusMessage({
-        type: 'success',
-        text: `Streamed "${record.manifest.filename}" directly to local disk with zero RAM buffering!`,
-      });
-    } catch (e: any) {
-      console.error('Direct disk stream error:', e);
-      setStatusMessage({ type: 'error', text: `Direct disk stream failed: ${e.message}` });
-    } finally {
-      setDownloadingId(null);
-      setDownloadProgress(0);
-      setDownloadStage('');
-    }
-  };
-
-  // Zero-Disk Remote URL Cloud Ingest to Pooled Drive
-  const handleRemoteIngest = async () => {
-    const trimmedUrl = remoteUrlInput.trim();
-    if (!trimmedUrl) return;
-    const targetAccount = activeAccounts.find(a => !a.provider || a.provider === 'google') || activeAccounts[0];
-    if (!targetAccount) {
-      setStatusMessage({ type: 'error', text: 'Connect at least 1 active Google Drive account to ingest remote URLs.' });
-      return;
-    }
-
-    try {
-      setIsIngestingRemote(true);
-      setStatusMessage({ type: 'info', text: `Streaming remote URL directly to ${targetAccount.email} (DriveShield_Vault)...` });
-
-      const folderId = await ensureDriveShieldVaultFolder(targetAccount);
-      const res = await fetch('/api/pool/remote-ingest', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          remoteUrl: trimmedUrl,
-          accessToken: targetAccount.accessToken,
-          folderId,
-        }),
-      });
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || `Ingest failed (${res.status})`);
-      }
-
-      await makeManifestChunksPublic(
-        {
-          version: '2.0',
-          filename: data.filename,
-          mimeType: data.mimeType || 'application/octet-stream',
-          totalSize: data.size || 0,
-          dataChunksCount: 1,
-          parityChunksCount: 0,
-          totalChunks: 1,
-          isEncrypted: false,
-          createdAt: Date.now(),
-          chunks: [
-            {
-              accountId: targetAccount.id,
-              accountEmail: targetAccount.email,
-              provider: 'google',
-              driveFileId: data.fileId,
-              chunkIndex: 0,
-              chunkSizeBytes: data.size || 0,
-            },
-          ],
-        },
-        accounts
-      );
-
-      const newManifest: ShardManifest = {
-        version: '2.0',
-        filename: data.filename,
-        mimeType: data.mimeType || 'application/octet-stream',
-        totalSize: data.size || 0,
-        dataChunksCount: 1,
-        parityChunksCount: 0,
-        totalChunks: 1,
-        isEncrypted: false,
-        createdAt: Date.now(),
-        chunks: [
-          {
-            accountId: targetAccount.id,
-            accountEmail: targetAccount.email,
-            provider: 'google',
-            driveFileId: data.fileId,
-            chunkIndex: 0,
-            chunkSizeBytes: data.size || 0,
-          },
-        ],
-      };
+      await makeManifestChunksPublic(newManifest, accounts);
 
       const newRecord: StoredManifestRecord = {
         id: data.fileId || Math.random().toString(36).substring(2, 9),

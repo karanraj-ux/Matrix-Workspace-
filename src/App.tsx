@@ -65,6 +65,7 @@ export default function App() {
   const [isGsiReady, setIsGsiReady] = useState(false);
   const [isAddingAccount, setIsAddingAccount] = useState(false);
   const [authConnectingStage, setAuthConnectingStage] = useState<string>('');
+  const [authErrorBanner, setAuthErrorBanner] = useState<string | null>(null);
   const preInitializedTokenClientRef = useRef<any>(null);
 
   // Cross-account Transfer State
@@ -266,11 +267,22 @@ export default function App() {
   const handleAuthCallback = async (tokenResponse: any) => {
     if (tokenResponse.error) {
       console.error('BYOK Login Error:', tokenResponse);
+      const errCode = String(tokenResponse.error || '');
+      if (errCode === 'access_denied') {
+        setAuthErrorBanner(
+          'Google blocked this Gmail account with Error 403 (access_denied) because the OAuth Consent Screen is still in "Testing" mode. In Google Cloud Console → Google Auth Platform → Audience, click "Publish App" to allow any Gmail account to sign in.'
+        );
+      } else if (errCode !== 'popup_closed_by_user') {
+        setAuthErrorBanner(
+          `Google sign-in could not complete (${tokenResponse.error_description || errCode}). Please try again.`
+        );
+      }
       setIsAddingAccount(false);
       setAuthConnectingStage('');
       return;
     }
 
+    setAuthErrorBanner(null);
     setAuthConnectingStage('Securing access token & profile...');
     const accessToken = tokenResponse.access_token;
 
@@ -625,6 +637,23 @@ export default function App() {
                 + OneDrive (5 GB)
               </button>
             </div>
+          </div>
+        )}
+
+        {/* OAuth Access Denied / Testing Mode Guidance Banner */}
+        {authErrorBanner && (
+          <div className="bg-amber-50 border-b border-amber-200 px-4 md:px-6 py-2.5 flex items-start justify-between gap-3 text-xs text-amber-950 shrink-0">
+            <div className="flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <span className="leading-relaxed">{authErrorBanner}</span>
+            </div>
+            <button
+              onClick={() => setAuthErrorBanner(null)}
+              className="text-amber-700 hover:text-amber-900 p-0.5 shrink-0 cursor-pointer"
+              aria-label="Dismiss auth notice"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
         )}
 

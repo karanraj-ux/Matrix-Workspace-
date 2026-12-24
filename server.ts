@@ -1,6 +1,68 @@
 import express from 'express';
 import path from 'path';
+import { Readable } from 'node:stream';
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 import { createServer as createViteServer } from 'vite';
+
+const isPrivateOrReservedIp = (ip: string): boolean => {
+  if (ip === '::1' || ip === '::') return true;
+  if (ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe80:')) return true;
+  if (ip.startsWith('::ffff:')) {
+    return isPrivateOrReservedIp(ip.slice(7));
+  }
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some(n => Number.isNaN(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+};
+
+const assertSafeExternalUrl = async (rawUrl: string): Promise<URL> => {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('Invalid URL format');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Only http:// and https:// URLs are allowed');
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (!hostname || hostname === 'localhost' || hostname.endsWith('.local') || hostname.endsWith('.internal')) {
+    throw new Error('Local or internal hostnames are not allowed');
+  }
+  if (isIP(hostname) && isPrivateOrReservedIp(hostname)) {
+    throw new Error('Private or loopback IP addresses are not allowed');
+  }
+  const records = await lookup(hostname, { all: true });
+  if (!records.length || records.some(r => isPrivateOrReservedIp(r.address))) {
+    throw new Error('Target host resolves to a restricted network address');
+  }
+  return parsed;
+};
+
+const fetchSafeExternalWithRedirects = async (rawUrl: string, maxRedirects = 5): Promise<Response> => {
+  let currentUrl = rawUrl;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const safeUrl = await assertSafeExternalUrl(currentUrl);
+    const res = await fetch(safeUrl.toString(), { redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) {
+        throw new Error('Upstream redirect missing Location header');
+      }
+      currentUrl = new URL(location, safeUrl).toString();
+      continue;
+    }
+    return res;
+  }
+  throw new Error('Too many redirects from remote URL');
+};
 
 async function startServer() {
   const app = express();
@@ -104,12 +166,12 @@ async function startServer() {
     res.json({ answer: room.answer || null });
   });
 
-    // Zero-Auth Public Chunk Proxy with full HTTP Range support
+  // Zero-Auth Public Chunk Proxy with streaming HTTP Range support
   app.get('/api/public-chunk', async (req, res) => {
     try {
       const fileId = req.query.fileId as string;
-      if (!fileId || typeof fileId !== 'string') {
-        res.status(400).send('Missing required fileId query parameter');
+      if (!fileId || typeof fileId !== 'string' || !/^[a-zA-Z0-9_-]{6,200}$/.test(fileId)) {
+        res.status(400).send('Invalid or missing fileId query parameter');
         return;
       }
 
@@ -141,26 +203,47 @@ async function startServer() {
       }
 
       res.setHeader('Content-Type', contentType);
+      res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Cache-Control', 'public, max-age=86400');
 
-      if (driveRes.headers.get('content-range')) {
-        res.setHeader('Content-Range', driveRes.headers.get('content-range')!);
+      const contentRange = driveRes.headers.get('content-range');
+      if (contentRange) {
+        res.setHeader('Content-Range', contentRange);
       }
-      if (driveRes.headers.get('content-length')) {
-        res.setHeader('Content-Length', driveRes.headers.get('content-length')!);
+      const contentLength = driveRes.headers.get('content-length');
+      if (contentLength) {
+        res.setHeader('Content-Length', contentLength);
       }
       res.status(driveRes.status);
 
-      const arrayBuffer = await driveRes.arrayBuffer();
-      res.send(Buffer.from(arrayBuffer));
+      if (!driveRes.body) {
+        res.end();
+        return;
+      }
+
+      const nodeStream = Readable.fromWeb(driveRes.body as any);
+      req.on('close', () => {
+        if (!nodeStream.destroyed) nodeStream.destroy();
+      });
+      nodeStream.on('error', (streamErr) => {
+        console.error('Public chunk stream error:', streamErr);
+        if (!res.headersSent) {
+          res.status(502).send('Stream interrupted');
+        } else {
+          res.end();
+        }
+      });
+      nodeStream.pipe(res);
     } catch (err: any) {
       console.error('Public chunk proxy server error:', err);
-      res.status(500).send(`Failed to proxy chunk: ${err.message}`);
+      if (!res.headersSent) {
+        res.status(500).send(`Failed to proxy chunk: ${err.message}`);
+      }
     }
   });
 
-  // Zero-Disk Remote URL Cloud Ingest to Google Drive Pool
+  // Zero-Disk Remote URL Cloud Ingest to Google Drive Pool (streaming pipe)
   app.post('/api/pool/remote-ingest', async (req, res) => {
     try {
       const { remoteUrl, filename, accessToken, folderId } = req.body;
@@ -172,29 +255,40 @@ async function startServer() {
         res.status(400).json({ error: 'Missing target Google Drive accessToken' });
         return;
       }
+      if (folderId !== undefined && folderId !== null && (typeof folderId !== 'string' || !/^[a-zA-Z0-9_-]{6,200}$/.test(folderId))) {
+        res.status(400).json({ error: 'Invalid folderId format' });
+        return;
+      }
 
-      const upstreamRes = await fetch(remoteUrl, { redirect: 'follow' });
+      const upstreamRes = await fetchSafeExternalWithRedirects(remoteUrl);
       if (!upstreamRes.ok) {
         res.status(upstreamRes.status).json({ error: `Remote URL returned HTTP ${upstreamRes.status}` });
         return;
       }
 
       const contentType = upstreamRes.headers.get('content-type') || 'application/octet-stream';
-      const arrayBuffer = await upstreamRes.arrayBuffer();
-      const buffer = Buffer.from(arrayBuffer);
-      const totalSize = buffer.byteLength;
+      const contentLengthHeader = upstreamRes.headers.get('content-length');
+      const parsedLength = contentLengthHeader ? Number(contentLengthHeader) : NaN;
+      const hasKnownLength = Number.isFinite(parsedLength) && parsedLength >= 0;
 
-      const resolvedName = filename || remoteUrl.split('/').pop()?.split('?')[0] || `remote_ingest_${Date.now()}.bin`;
+      const rawFilename = (typeof filename === 'string' && filename.trim())
+        ? filename.trim()
+        : (remoteUrl.split('/').pop()?.split('?')[0] || `remote_ingest_${Date.now()}.bin`);
+      const resolvedName = rawFilename.replace(/[\\/\0\r\n]/g, '_').slice(0, 180) || `remote_ingest_${Date.now()}.bin`;
+
+      const initHeaders: Record<string, string> = {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': contentType,
+      };
+      if (hasKnownLength) {
+        initHeaders['X-Upload-Content-Length'] = `${parsedLength}`;
+      }
 
       // Initialize Resumable Upload in target Google Drive
       const initRes = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable', {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json; charset=UTF-8',
-          'X-Upload-Content-Type': contentType,
-          'X-Upload-Content-Length': `${totalSize}`,
-        },
+        headers: initHeaders,
         body: JSON.stringify({
           name: resolvedName,
           ...(folderId ? { parents: [folderId] } : {}),
@@ -212,14 +306,39 @@ async function startServer() {
         return;
       }
 
-      const uploadRes = await fetch(uploadLocation, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': contentType,
-          'Content-Length': `${totalSize}`,
-        },
-        body: buffer,
-      });
+      let uploadRes: Response;
+      let totalSize = hasKnownLength ? parsedLength : 0;
+
+      if (upstreamRes.body && hasKnownLength) {
+        // Stream directly to Google Drive without buffering the entire file in server memory
+        uploadRes = await fetch(uploadLocation, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': contentType,
+            'Content-Length': `${parsedLength}`,
+          },
+          body: upstreamRes.body as any,
+          // @ts-expect-error Node fetch requires duplex: 'half' when streaming request bodies
+          duplex: 'half',
+        });
+      } else {
+        const MAX_FALLBACK_BYTES = 100 * 1024 * 1024; // 100 MB safety cap if upstream omits Content-Length
+        const arrayBuffer = await upstreamRes.arrayBuffer();
+        if (arrayBuffer.byteLength > MAX_FALLBACK_BYTES) {
+          res.status(413).json({ error: 'Remote server omitted Content-Length and file exceeds 100 MB safety cap.' });
+          return;
+        }
+        const buffer = Buffer.from(arrayBuffer);
+        totalSize = buffer.byteLength;
+        uploadRes = await fetch(uploadLocation, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': contentType,
+            'Content-Length': `${totalSize}`,
+          },
+          body: buffer,
+        });
+      }
 
       if (!uploadRes.ok) {
         const errText = await uploadRes.text().catch(() => '');
@@ -232,94 +351,42 @@ async function startServer() {
         status: 'ok',
         fileId: fileData.id,
         filename: resolvedName,
-        size: totalSize,
+        size: totalSize || Number(fileData.size || 0),
         mimeType: contentType,
       });
     } catch (err: any) {
       console.error('Remote ingest error:', err);
-      res.status(500).json({ error: err.message || 'Remote URL ingest failed' });
+      const status = /invalid url|not allowed|restricted network/i.test(err?.message || '') ? 400 : 500;
+      res.status(status).json({ error: err.message || 'Remote URL ingest failed' });
     }
   });
 
-  // Zero-Disk Remote URL Cloud Ingest to Google Drive Pool
-  app.post('/api/pool/remote-ingest', async (req, res) => {
-    try {
-      const { remoteUrl, filename, accessToken, folderId } = req.body;
-      if (!remoteUrl || typeof remoteUrl !== 'string') {
-        res.status(400).json({ error: 'Missing required remoteUrl' });
-        return;
-      }
-      if (!accessToken || typeof accessToken !== 'string') {
-        res.status(400).json({ error: 'Missing target Google Drive accessToken' });
-        return;
-      }
+  // Standalone public legal pages for OAuth Branding & verification
+  const publicDir =
+    process.env.NODE_ENV === 'production'
+      ? path.join(process.cwd(), 'dist')
+      : path.join(process.cwd(), 'public');
 
-      const upstreamRes = await fetch(remoteUrl, { redirect: 'follow' });
-      if (!upstreamRes.ok) {
-        res.status(upstreamRes.status).json({ error: `Remote URL returned HTTP ${upstreamRes.status}` });
-        return;
-      }
+  app.get(['/privacy', '/privacy/'], (_req, res) => {
+    res.sendFile(path.join(publicDir, 'privacy.html'));
+  });
 
-      const contentType = upstreamRes.headers.get('content-type') || 'application/octet-stream';
-      const arrayBuffer = await upstreamRes.arrayBuffer();
-      const buffer = Buffer.from(arrayBuffer);
-      const totalSize = buffer.byteLength;
+  app.get(['/terms', '/terms/'], (_req, res) => {
+    res.sendFile(path.join(publicDir, 'terms.html'));
+  });
 
-      const resolvedName = filename || remoteUrl.split('/').pop()?.split('?')[0] || `remote_ingest_${Date.now()}.bin`;
+  // Standalone public legal pages for OAuth Branding & verification
+  const publicDir =
+    process.env.NODE_ENV === 'production'
+      ? path.join(process.cwd(), 'dist')
+      : path.join(process.cwd(), 'public');
 
-      // Initialize Resumable Upload in target Google Drive
-      const initRes = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json; charset=UTF-8',
-          'X-Upload-Content-Type': contentType,
-          'X-Upload-Content-Length': `${totalSize}`,
-        },
-        body: JSON.stringify({
-          name: resolvedName,
-          ...(folderId ? { parents: [folderId] } : {}),
-          properties: {
-            isolatedVault: 'DriveShield_Vault',
-            remoteIngestSource: remoteUrl.slice(0, 120),
-          },
-        }),
-      });
+  app.get(['/privacy', '/privacy/'], (_req, res) => {
+    res.sendFile(path.join(publicDir, 'privacy.html'));
+  });
 
-      const uploadLocation = initRes.headers.get('Location');
-      if (!initRes.ok || !uploadLocation) {
-        const errText = await initRes.text().catch(() => '');
-        res.status(502).json({ error: `Failed to initialize Drive upload session: ${errText || initRes.statusText}` });
-        return;
-      }
-
-      const uploadRes = await fetch(uploadLocation, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': contentType,
-          'Content-Length': `${totalSize}`,
-        },
-        body: buffer,
-      });
-
-      if (!uploadRes.ok) {
-        const errText = await uploadRes.text().catch(() => '');
-        res.status(502).json({ error: `Failed to stream remote payload to Drive: ${errText || uploadRes.statusText}` });
-        return;
-      }
-
-      const fileData = await uploadRes.json();
-      res.json({
-        status: 'ok',
-        fileId: fileData.id,
-        filename: resolvedName,
-        size: totalSize,
-        mimeType: contentType,
-      });
-    } catch (err: any) {
-      console.error('Remote ingest error:', err);
-      res.status(500).json({ error: err.message || 'Remote URL ingest failed' });
-    }
+  app.get(['/terms', '/terms/'], (_req, res) => {
+    res.sendFile(path.join(publicDir, 'terms.html'));
   });
 
   // Vite middleware for development vs static build for production
