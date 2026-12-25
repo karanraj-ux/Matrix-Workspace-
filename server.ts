@@ -375,20 +375,6 @@ async function startServer() {
     res.sendFile(path.join(publicDir, 'terms.html'));
   });
 
-  // Standalone public legal pages for OAuth Branding & verification
-  const publicDir =
-    process.env.NODE_ENV === 'production'
-      ? path.join(process.cwd(), 'dist')
-      : path.join(process.cwd(), 'public');
-
-  app.get(['/privacy', '/privacy/'], (_req, res) => {
-    res.sendFile(path.join(publicDir, 'privacy.html'));
-  });
-
-  app.get(['/terms', '/terms/'], (_req, res) => {
-    res.sendFile(path.join(publicDir, 'terms.html'));
-  });
-
   // Vite middleware for development vs static build for production
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
