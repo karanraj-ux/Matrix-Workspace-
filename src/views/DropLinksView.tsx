@@ -1,7 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { Check, Copy, ExternalLink, FolderPlus, Plus, QrCode, ShieldOff, Trash2, X } from 'lucide-react';
-import type { DriveFolderOption, DropLinkRecord, GoogleAccountSession } from '../types/app';
+import type {
+  DeviceDropFileItem,
+  DriveFolderOption,
+  DropLinkRecord,
+  GoogleAccountSession,
+} from '../types/app';
 import {
   addLinkToRegistry,
   deleteLinkFromRegistry,
@@ -11,10 +16,23 @@ import {
   revokeLinkInRegistry,
 } from '../services/driveDropRegistry';
 import { formatBytes, formatRelativeTime } from '../utils/formatters';
+import { MyDevicesPanel } from '../components/MyDevicesPanel';
 
 interface DropLinksViewProps {
   session: GoogleAccountSession | null;
   offlineOAuthEnabled: boolean;
+  deviceFiles: DeviceDropFileItem[];
+  currentDeviceId: string;
+  onAddDeviceFile: (meta: {
+    driveFileId: string;
+    name: string;
+    size: number;
+    mimeType: string;
+    folderId: string;
+    autoDeleteAfterDownload?: boolean;
+  }) => void;
+  onDeleteDeviceFile: (id: string) => void;
+  onSyncNow: () => void;
   onSignIn: (requestOffline?: boolean) => void;
   onNavigateToDrop: (token: string) => void;
 }
@@ -29,9 +47,15 @@ const SIZE_OPTIONS = [
 export const DropLinksView: React.FC<DropLinksViewProps> = ({
   session,
   offlineOAuthEnabled,
+  deviceFiles,
+  currentDeviceId,
+  onAddDeviceFile,
+  onDeleteDeviceFile,
+  onSyncNow,
   onSignIn,
   onNavigateToDrop,
 }) => {
+  const [subTab, setSubTab] = useState<'receive' | 'devices'>('receive');
   const [folders, setFolders] = useState<DriveFolderOption[]>([]);
   const [links, setLinks] = useState<DropLinkRecord[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -83,7 +107,7 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
     };
   }, [session?.accessToken]);
 
-  const buildShareUrl = (token: string) => `${window.location.origin}/d/${token}`;
+  const buildShareUrl = (token: string) => `${window.location.origin}/?d=${encodeURIComponent(token)}`;
 
   const handleCreateLink = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -227,34 +251,74 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
 
   return (
     <div className="max-w-4xl mx-auto w-full px-4 sm:px-6 py-6 sm:py-8 space-y-8">
-      <div className="space-y-1">
-        <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900">
-          Blind Drop Links
-        </h1>
-        <p className="text-sm text-slate-600">
-          Let anyone upload directly into your Google Drive folder without logging in. Files belong to you and bypass our server.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div className="space-y-1">
+          <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900">
+            {subTab === 'receive' ? 'Blind Drop Links' : 'My Devices'}
+          </h1>
+          <p className="text-sm text-slate-600">
+            {subTab === 'receive'
+              ? 'Let anyone upload directly into your Google Drive folder without logging in. Files belong to you and bypass our server.'
+              : 'Send large files (even 5 GB+) straight between your own laptop and phone through DriveShield Inbox.'}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-0.5 p-0.5 bg-slate-200/70 rounded-lg self-start sm:self-auto shrink-0">
+          <button
+            type="button"
+            onClick={() => setSubTab('receive')}
+            className={`px-3.5 py-1.5 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 min-h-[38px] ${
+              subTab === 'receive'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Receive (Blind Links)
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('devices')}
+            className={`px-3.5 py-1.5 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 min-h-[38px] tabular-nums ${
+              subTab === 'devices'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            My Devices{deviceFiles.length > 0 ? ` (${deviceFiles.length})` : ''}
+          </button>
+        </div>
       </div>
 
-      {error && (
-        <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg text-sm text-red-800 flex items-center justify-between gap-3">
-          <span>{error}</span>
-          <button onClick={() => setError(null)} className="text-red-700 hover:text-red-900" aria-label="Dismiss error">
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
+      {subTab === 'devices' ? (
+        <MyDevicesPanel
+          session={session}
+          deviceFiles={deviceFiles}
+          currentDeviceId={currentDeviceId}
+          onAddDeviceFile={onAddDeviceFile}
+          onDeleteDeviceFile={onDeleteDeviceFile}
+          onSyncNow={onSyncNow}
+        />
+      ) : (
+        <>
+          {error && (
+            <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg text-sm text-red-800 flex items-center justify-between gap-3">
+              <span>{error}</span>
+              <button onClick={() => setError(null)} className="text-red-700 hover:text-red-900" aria-label="Dismiss error">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
 
-      {warning && (
-        <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg text-sm text-amber-900 flex items-center justify-between gap-3">
-          <span>{warning}</span>
-          <button onClick={() => setWarning(null)} className="text-amber-700 hover:text-amber-900" aria-label="Dismiss notice">
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
+          {warning && (
+            <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg text-sm text-amber-900 flex items-center justify-between gap-3">
+              <span>{warning}</span>
+              <button onClick={() => setWarning(null)} className="text-amber-700 hover:text-amber-900" aria-label="Dismiss notice">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
 
-      {/* Create Blind Drop Form */}
+          {/* Create Blind Drop Form */}
       <form
         onSubmit={handleCreateLink}
         className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5"
@@ -524,6 +588,8 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
             </button>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

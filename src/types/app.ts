@@ -26,7 +26,27 @@ export interface ClipboardDeviceRegister {
   liveText: string;
   liveHlc: HlcTimestamp;
   items: Record<string, ClipboardItem>;
+  /** Rolling auto-history snapshots (up to 100 newest merged across devices) */
+  history?: Record<string, ClipboardItem>;
+  /** Personal laptop <-> phone file drops routed to DriveShield Inbox */
+  deviceFiles?: Record<string, DeviceDropFileItem>;
   updatedAt: number;
+}
+
+export interface DeviceDropFileItem {
+  id: string;
+  driveFileId: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  folderId: string;
+  deviceId: string;
+  deviceLabel: string;
+  hlc: HlcTimestamp;
+  createdAt: number;
+  deleted?: boolean;
+  /** Optional auto-delete after first download on another device */
+  autoDeleteAfterDownload?: boolean;
 }
 
 export interface SyncStatusState {

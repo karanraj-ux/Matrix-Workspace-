@@ -39,13 +39,21 @@ const SCOPES =
   'email profile openid https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.appdata';
 const CLIENT_ID = firebaseConfig.oAuthClientId;
 
-function parseDropTokenFromPath(pathname: string): string | null {
-  const match = /^\/d\/([^/?#]+)\/?$/.exec(pathname);
-  if (!match) return null;
+function parseDropTokenFromLocation(loc: { pathname: string; search: string; hash: string }): string | null {
   try {
-    return decodeURIComponent(match[1]);
+    const queryToken = new URLSearchParams(loc.search).get('d');
+    if (queryToken && queryToken.length > 10) return queryToken;
+
+    if (loc.hash && loc.hash.startsWith('#d=')) {
+      const hashToken = decodeURIComponent(loc.hash.slice(3));
+      if (hashToken.length > 10) return hashToken;
+    }
+
+    const match = /^\/d\/([^/?#]+)\/?$/.exec(loc.pathname);
+    if (match) return decodeURIComponent(match[1]);
+    return null;
   } catch {
-    return match[1];
+    return null;
   }
 }
 
@@ -63,7 +71,9 @@ async function fetchGoogleProfile(accessToken: string): Promise<{ email: string;
 }
 
 export default function App() {
-  const [pathname, setPathname] = useState(() => window.location.pathname);
+  const [locationKey, setLocationKey] = useState(
+    () => `${window.location.pathname}${window.location.search}${window.location.hash}`
+  );
   const [activeTab, setActiveTab] = useState<'clipboard' | 'drops'>('clipboard');
   const [session, setSession] = useState<GoogleAccountSession | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -78,7 +88,8 @@ export default function App() {
 
   // Track browser navigation cleanly
   useEffect(() => {
-    const onPop = () => setPathname(window.location.pathname);
+    const onPop = () =>
+      setLocationKey(`${window.location.pathname}${window.location.search}${window.location.hash}`);
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
   }, []);
@@ -122,7 +133,7 @@ export default function App() {
 
   const navigate = useCallback((nextPath: string) => {
     window.history.pushState({}, '', nextPath);
-    setPathname(nextPath);
+    setLocationKey(`${window.location.pathname}${window.location.search}${window.location.hash}`);
   }, []);
 
   const handleSignIn = useCallback(
@@ -219,8 +230,13 @@ export default function App() {
     setAuthError(null);
   };
 
-  // Public Blind Drop route (/d/:token) — zero login required
-  const dropToken = parseDropTokenFromPath(pathname);
+  // Public Blind Drop route (/?d=<token> or legacy /d/:token) — zero login required
+  const dropToken = parseDropTokenFromLocation({
+    pathname: window.location.pathname,
+    search: window.location.search,
+    hash: window.location.hash,
+  });
+  void locationKey;
   if (dropToken) {
     return (
       <PublicDropView
@@ -312,10 +328,14 @@ export default function App() {
             liveText={clipboardSnap.liveText}
             liveDeviceLabel={clipboardSnap.liveDeviceLabel}
             items={clipboardSnap.items}
+            history={clipboardSnap.history}
             status={clipboardSnap.status}
             onLiveTextChange={text => engineRef.current?.setLiveText(text)}
+            onRecordHistory={text => engineRef.current?.recordHistory(text)}
             onPinItem={text => engineRef.current?.pinItem(text)}
             onDeleteItem={id => engineRef.current?.deleteItem(id)}
+            onDeleteHistoryItem={id => engineRef.current?.deleteHistoryItem(id)}
+            onClearHistory={() => engineRef.current?.clearHistory()}
             onClearLive={() => engineRef.current?.clearLiveText()}
             onSyncNow={() => engineRef.current?.syncNow()}
             onSignIn={() => handleSignIn(offlineOAuthEnabled)}
@@ -324,8 +344,13 @@ export default function App() {
           <DropLinksView
             session={session}
             offlineOAuthEnabled={offlineOAuthEnabled}
+            deviceFiles={clipboardSnap.deviceFiles}
+            currentDeviceId={engineRef.current?.getDeviceId() || ''}
+            onAddDeviceFile={meta => engineRef.current?.addDeviceFile(meta)}
+            onDeleteDeviceFile={id => engineRef.current?.deleteDeviceFile(id)}
+            onSyncNow={() => engineRef.current?.syncNow()}
             onSignIn={handleSignIn}
-            onNavigateToDrop={token => navigate(`/d/${encodeURIComponent(token)}`)}
+            onNavigateToDrop={token => navigate(`/?d=${encodeURIComponent(token)}`)}
           />
         )}
       </main>

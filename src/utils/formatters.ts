@@ -38,3 +38,19 @@ export function formatRelativeTime(timestamp: number | null): string {
   const days = Math.floor(hrs / 24);
   return `${days}d ago`;
 }
+
+export function formatExactTimestamp(timestamp: number | null): string {
+  if (!timestamp) return '';
+  try {
+    const d = new Date(timestamp);
+    return d.toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  } catch {
+    return new Date(timestamp).toLocaleString();
+  }
+}

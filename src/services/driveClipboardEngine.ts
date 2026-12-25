@@ -1,13 +1,16 @@
 import type {
   ClipboardDeviceRegister,
   ClipboardItem,
+  DeviceDropFileItem,
   HlcTimestamp,
   SyncStatusState,
 } from '../types/app';
 
+export const HISTORY_LIMIT = 100;
 const REGISTER_PREFIX = 'driveshield_clip_';
 const DEVICE_ID_KEY = 'driveshield_device_id_v1';
 const LOCAL_CACHE_KEY = 'driveshield_clip_cache_v1';
+const MAX_LOCAL_TOMBSTONES = 40;
 
 // ---------------------------------------------------------------------------
 // Hybrid Logical Clock (HLC) helpers for lock-free multi-device ordering
@@ -116,12 +119,46 @@ export function createEmptyRegister(deviceId: string): ClipboardDeviceRegister {
     liveText: '',
     liveHlc: { wall: 0, logical: 0, deviceId },
     items: {},
+    history: {},
+    deviceFiles: {},
     updatedAt: Date.now(),
   };
 }
 
+function pruneHistoryMap(map: Record<string, ClipboardItem>): Record<string, ClipboardItem> {
+  const entries = Object.values(map).filter(item => item && item.hlc);
+  const active = entries
+    .filter(item => !item.deleted)
+    .sort((a, b) => compareHlc(b.hlc, a.hlc))
+    .slice(0, HISTORY_LIMIT);
+  const tombstones = entries
+    .filter(item => item.deleted)
+    .sort((a, b) => compareHlc(b.hlc, a.hlc))
+    .slice(0, MAX_LOCAL_TOMBSTONES);
+  const next: Record<string, ClipboardItem> = {};
+  for (const item of [...active, ...tombstones]) {
+    next[item.id] = item;
+  }
+  return next;
+}
+
+function mergeRecordByHlc<T extends { hlc: HlcTimestamp }>(
+  a: Record<string, T> | undefined,
+  b: Record<string, T> | undefined
+): Record<string, T> {
+  const out: Record<string, T> = { ...(a || {}) };
+  for (const [id, item] of Object.entries(b || {})) {
+    if (!item || !item.hlc) continue;
+    const ex = out[id];
+    if (!ex || compareHlc(item.hlc, ex.hlc) > 0) {
+      out[id] = item;
+    }
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
-// CRDT merge: LWW-Register for liveText + LWW-Element-Set for pinned items
+// CRDT merge: LWW-Register for liveText + LWW-Element-Set for pinned/history/files
 // ---------------------------------------------------------------------------
 
 export function mergeRegisters(registers: ClipboardDeviceRegister[]): {
@@ -129,6 +166,8 @@ export function mergeRegisters(registers: ClipboardDeviceRegister[]): {
   liveHlc: HlcTimestamp;
   liveDeviceLabel: string;
   items: ClipboardItem[];
+  history: ClipboardItem[];
+  deviceFiles: DeviceDropFileItem[];
   activeDevices: number;
 } {
   let winningLive: { text: string; hlc: HlcTimestamp; label: string } = {
@@ -138,6 +177,8 @@ export function mergeRegisters(registers: ClipboardDeviceRegister[]): {
   };
 
   const mergedItems = new Map<string, ClipboardItem>();
+  const mergedHistory = new Map<string, ClipboardItem>();
+  const mergedDeviceFiles = new Map<string, DeviceDropFileItem>();
   const seenDevices = new Set<string>();
 
   for (const reg of registers) {
@@ -160,10 +201,39 @@ export function mergeRegisters(registers: ClipboardDeviceRegister[]): {
         }
       }
     }
+
+    if (reg.history && typeof reg.history === 'object') {
+      for (const [id, item] of Object.entries(reg.history)) {
+        if (!item || !item.hlc) continue;
+        const existing = mergedHistory.get(id);
+        if (!existing || compareHlc(item.hlc, existing.hlc) > 0) {
+          mergedHistory.set(id, item);
+        }
+      }
+    }
+
+    if (reg.deviceFiles && typeof reg.deviceFiles === 'object') {
+      for (const [id, file] of Object.entries(reg.deviceFiles)) {
+        if (!file || !file.hlc) continue;
+        const existing = mergedDeviceFiles.get(id);
+        if (!existing || compareHlc(file.hlc, existing.hlc) > 0) {
+          mergedDeviceFiles.set(id, file);
+        }
+      }
+    }
   }
 
   const visibleItems = Array.from(mergedItems.values())
     .filter(item => !item.deleted)
+    .sort((a, b) => compareHlc(b.hlc, a.hlc));
+
+  const visibleHistory = Array.from(mergedHistory.values())
+    .filter(item => !item.deleted)
+    .sort((a, b) => compareHlc(b.hlc, a.hlc))
+    .slice(0, HISTORY_LIMIT);
+
+  const visibleDeviceFiles = Array.from(mergedDeviceFiles.values())
+    .filter(file => !file.deleted)
     .sort((a, b) => compareHlc(b.hlc, a.hlc));
 
   return {
@@ -171,6 +241,8 @@ export function mergeRegisters(registers: ClipboardDeviceRegister[]): {
     liveHlc: winningLive.hlc,
     liveDeviceLabel: winningLive.label,
     items: visibleItems,
+    history: visibleHistory,
+    deviceFiles: visibleDeviceFiles,
     activeDevices: Math.max(1, seenDevices.size),
   };
 }
@@ -185,7 +257,12 @@ export function loadLocalRegisterCache(deviceId: string): ClipboardDeviceRegiste
     if (!raw) return createEmptyRegister(deviceId);
     const parsed = JSON.parse(raw) as ClipboardDeviceRegister;
     if (parsed && parsed.schemaVersion === 1 && parsed.deviceId === deviceId) {
-      return parsed;
+      return {
+        ...parsed,
+        items: parsed.items || {},
+        history: parsed.history || {},
+        deviceFiles: parsed.deviceFiles || {},
+      };
     }
   } catch {
     // ignore corrupt local cache
@@ -197,7 +274,17 @@ export function saveLocalRegisterCache(reg: ClipboardDeviceRegister): void {
   try {
     localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify(reg));
   } catch {
-    // ignore storage quota errors
+    // Limitless clipboard text can exceed localStorage quota; keep lightweight metadata locally
+    try {
+      const compact: ClipboardDeviceRegister = {
+        ...reg,
+        liveText: '',
+        history: {},
+      };
+      localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify(compact));
+    } catch {
+      // ignore if storage is completely disabled
+    }
   }
 }
 
@@ -210,6 +297,8 @@ export interface DriveClipboardSnapshot {
   liveHlc: HlcTimestamp;
   liveDeviceLabel: string;
   items: ClipboardItem[];
+  history: ClipboardItem[];
+  deviceFiles: DeviceDropFileItem[];
   activeDevices: number;
   status: SyncStatusState;
 }
@@ -225,6 +314,7 @@ export class DriveClipboardEngine {
   private fileIdToDeviceId = new Map<string, string>();
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private writeTimer: ReturnType<typeof setTimeout> | null = null;
+  private historySnapshotTimer: ReturnType<typeof setTimeout> | null = null;
   private isDestroyed = false;
   private isWriting = false;
   private hasPendingWrite = false;
@@ -279,14 +369,17 @@ export class DriveClipboardEngine {
     this.accessToken = null;
     if (this.pollTimer) clearTimeout(this.pollTimer);
     if (this.writeTimer) clearTimeout(this.writeTimer);
+    if (this.historySnapshotTimer) clearTimeout(this.historySnapshotTimer);
     this.pollTimer = null;
     this.writeTimer = null;
+    this.historySnapshotTimer = null;
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     }
   }
 
   // Mutations (instant optimistic local update + debounced Drive write)
+  // Live clipboard text is intentionally limitless (no word or character cap).
   setLiveText(text: string): void {
     this.lastActivityAt = Date.now();
     const nextHlc = tickHlc(this.localRegister.liveHlc, this.deviceId);
@@ -300,6 +393,120 @@ export class DriveClipboardEngine {
     saveLocalRegisterCache(this.localRegister);
     this.emit();
     this.scheduleWrite(320);
+
+    // Auto-record a history snapshot after 2.5s of idle typing (never per keystroke)
+    if (this.historySnapshotTimer) clearTimeout(this.historySnapshotTimer);
+    if (text.trim()) {
+      const snapshotText = text;
+      this.historySnapshotTimer = setTimeout(() => {
+        this.historySnapshotTimer = null;
+        this.recordHistory(snapshotText);
+      }, 2500);
+    }
+  }
+
+  recordHistory(content: string): ClipboardItem | null {
+    if (!content.trim()) return null;
+    if (this.historySnapshotTimer) {
+      clearTimeout(this.historySnapshotTimer);
+      this.historySnapshotTimer = null;
+    }
+
+    // Deduplicate consecutive identical entries against newest merged history item
+    const latestMerged = this.buildSnapshot().history[0];
+    if (latestMerged && latestMerged.content === content) {
+      return null;
+    }
+
+    this.lastActivityAt = Date.now();
+    const id = 'h_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+    const hlc = tickHlc(this.getLatestHlc(), this.deviceId);
+    const entry: ClipboardItem = {
+      id,
+      content,
+      kind: classifyContent(content),
+      pinned: false,
+      deleted: false,
+      deviceId: this.deviceId,
+      deviceLabel: this.deviceLabel,
+      hlc,
+      createdAt: Date.now(),
+    };
+    const nextHistory = pruneHistoryMap({
+      ...(this.localRegister.history || {}),
+      [id]: entry,
+    });
+    this.localRegister = {
+      ...this.localRegister,
+      deviceLabel: this.deviceLabel,
+      history: nextHistory,
+      updatedAt: Date.now(),
+    };
+    saveLocalRegisterCache(this.localRegister);
+    this.emit();
+    this.scheduleWrite(220);
+    return entry;
+  }
+
+  deleteHistoryItem(id: string): void {
+    this.lastActivityAt = Date.now();
+    const merged = this.buildSnapshot().history.find(h => h.id === id);
+    const baseHlc = merged?.hlc || this.getLatestHlc();
+    const hlc = tickHlc(baseHlc, this.deviceId);
+    const tombstone: ClipboardItem = {
+      id,
+      content: '',
+      kind: 'text',
+      pinned: false,
+      deleted: true,
+      deviceId: this.deviceId,
+      deviceLabel: this.deviceLabel,
+      hlc,
+      createdAt: Date.now(),
+    };
+    const nextHistory = pruneHistoryMap({
+      ...(this.localRegister.history || {}),
+      [id]: tombstone,
+    });
+    this.localRegister = {
+      ...this.localRegister,
+      history: nextHistory,
+      updatedAt: Date.now(),
+    };
+    saveLocalRegisterCache(this.localRegister);
+    this.emit();
+    this.scheduleWrite(150);
+  }
+
+  clearHistory(): void {
+    this.lastActivityAt = Date.now();
+    const active = this.buildSnapshot().history;
+    if (active.length === 0) return;
+    let cursor = this.getLatestHlc();
+    const nextHistory: Record<string, ClipboardItem> = { ...(this.localRegister.history || {}) };
+    const now = Date.now();
+    for (const item of active) {
+      cursor = tickHlc(cursor, this.deviceId);
+      nextHistory[item.id] = {
+        id: item.id,
+        content: '',
+        kind: 'text',
+        pinned: false,
+        deleted: true,
+        deviceId: this.deviceId,
+        deviceLabel: this.deviceLabel,
+        hlc: cursor,
+        createdAt: now,
+      };
+    }
+    this.localRegister = {
+      ...this.localRegister,
+      history: nextHistory,
+      updatedAt: now,
+    };
+    saveLocalRegisterCache(this.localRegister);
+    this.emit();
+    this.scheduleWrite(150);
   }
 
   pinItem(content: string): ClipboardItem | null {
@@ -357,7 +564,77 @@ export class DriveClipboardEngine {
     this.scheduleWrite(120);
   }
 
+  addDeviceFile(meta: {
+    driveFileId: string;
+    name: string;
+    size: number;
+    mimeType: string;
+    folderId: string;
+    autoDeleteAfterDownload?: boolean;
+  }): DeviceDropFileItem {
+    this.lastActivityAt = Date.now();
+    const id = 'f_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+    const hlc = tickHlc(this.getLatestHlc(), this.deviceId);
+    const record: DeviceDropFileItem = {
+      id,
+      driveFileId: meta.driveFileId,
+      name: meta.name,
+      size: meta.size,
+      mimeType: meta.mimeType || 'application/octet-stream',
+      folderId: meta.folderId,
+      deviceId: this.deviceId,
+      deviceLabel: this.deviceLabel,
+      hlc,
+      createdAt: Date.now(),
+      deleted: false,
+      autoDeleteAfterDownload: Boolean(meta.autoDeleteAfterDownload),
+    };
+    this.localRegister = {
+      ...this.localRegister,
+      deviceLabel: this.deviceLabel,
+      deviceFiles: { ...(this.localRegister.deviceFiles || {}), [id]: record },
+      updatedAt: Date.now(),
+    };
+    saveLocalRegisterCache(this.localRegister);
+    this.emit();
+    this.scheduleWrite(120);
+    return record;
+  }
+
+  deleteDeviceFile(id: string): void {
+    this.lastActivityAt = Date.now();
+    const existing = this.buildSnapshot().deviceFiles.find(f => f.id === id);
+    const baseHlc = existing?.hlc || this.getLatestHlc();
+    const hlc = tickHlc(baseHlc, this.deviceId);
+    const tombstone: DeviceDropFileItem = {
+      id,
+      driveFileId: existing?.driveFileId || '',
+      name: existing?.name || '',
+      size: 0,
+      mimeType: 'application/octet-stream',
+      folderId: existing?.folderId || '',
+      deviceId: this.deviceId,
+      deviceLabel: this.deviceLabel,
+      hlc,
+      createdAt: Date.now(),
+      deleted: true,
+    };
+    this.localRegister = {
+      ...this.localRegister,
+      deviceFiles: { ...(this.localRegister.deviceFiles || {}), [id]: tombstone },
+      updatedAt: Date.now(),
+    };
+    saveLocalRegisterCache(this.localRegister);
+    this.emit();
+    this.scheduleWrite(120);
+  }
+
   clearLiveText(): void {
+    // Save current text to auto-history before clearing so accidental clears are recoverable
+    const current = this.buildSnapshot().liveText;
+    if (current.trim()) {
+      this.recordHistory(current);
+    }
     this.setLiveText('');
   }
 
@@ -392,14 +669,20 @@ export class DriveClipboardEngine {
 
   private getLatestHlc(): HlcTimestamp {
     let latest = this.localRegister.liveHlc;
-    for (const item of Object.values(this.localRegister.items)) {
-      if (compareHlc(item.hlc, latest) > 0) latest = item.hlc;
-    }
-    for (const reg of this.remoteRegisters.values()) {
-      if (reg.liveHlc && compareHlc(reg.liveHlc, latest) > 0) latest = reg.liveHlc;
-      for (const item of Object.values(reg.items || {})) {
+    const scanMap = (map: Record<string, { hlc: HlcTimestamp }> | undefined) => {
+      if (!map) return;
+      for (const item of Object.values(map)) {
         if (item?.hlc && compareHlc(item.hlc, latest) > 0) latest = item.hlc;
       }
+    };
+    scanMap(this.localRegister.items);
+    scanMap(this.localRegister.history);
+    scanMap(this.localRegister.deviceFiles);
+    for (const reg of this.remoteRegisters.values()) {
+      if (reg.liveHlc && compareHlc(reg.liveHlc, latest) > 0) latest = reg.liveHlc;
+      scanMap(reg.items);
+      scanMap(reg.history);
+      scanMap(reg.deviceFiles);
     }
     return latest;
   }
@@ -474,16 +757,21 @@ export class DriveClipboardEngine {
               compareHlc(remoteOwn.liveHlc, this.localRegister.liveHlc) > 0
                 ? remoteOwn.liveText
                 : this.localRegister.liveText;
-            const mergedItems: Record<string, ClipboardItem> = { ...(remoteOwn.items || {}) };
-            for (const [id, item] of Object.entries(this.localRegister.items)) {
-              const ex = mergedItems[id];
-              if (!ex || compareHlc(item.hlc, ex.hlc) > 0) mergedItems[id] = item;
-            }
+            const mergedItems = mergeRecordByHlc(remoteOwn.items, this.localRegister.items);
+            const mergedHistory = pruneHistoryMap(
+              mergeRecordByHlc(remoteOwn.history, this.localRegister.history)
+            );
+            const mergedDeviceFiles = mergeRecordByHlc(
+              remoteOwn.deviceFiles,
+              this.localRegister.deviceFiles
+            );
             this.localRegister = {
               ...this.localRegister,
               liveText: mergedLive,
               liveHlc: compareHlc(remoteOwn.liveHlc, this.localRegister.liveHlc) > 0 ? remoteOwn.liveHlc : nextHlc,
               items: mergedItems,
+              history: mergedHistory,
+              deviceFiles: mergedDeviceFiles,
             };
             saveLocalRegisterCache(this.localRegister);
           }
@@ -495,7 +783,12 @@ export class DriveClipboardEngine {
     );
 
     // Ensure our own register exists on Drive
-    if (!this.ownFileId && (this.localRegister.liveText || Object.keys(this.localRegister.items).length > 0)) {
+    const hasLocalData =
+      Boolean(this.localRegister.liveText) ||
+      Object.keys(this.localRegister.items || {}).length > 0 ||
+      Object.keys(this.localRegister.history || {}).length > 0 ||
+      Object.keys(this.localRegister.deviceFiles || {}).length > 0;
+    if (!this.ownFileId && hasLocalData) {
       await this.flushWrite();
     }
 
