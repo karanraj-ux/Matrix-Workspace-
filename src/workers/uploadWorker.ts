@@ -1,0 +1,322 @@
+/// <reference lib="webworker" />
+
+// ---------------------------------------------------------------------------
+// Compact pure-JS SHA-256 helper (works synchronously in Web Worker without
+// blocking main UI thread, used for fast partial fingerprint + PoW solver)
+// ---------------------------------------------------------------------------
+
+async function sha256Hex(data: ArrayBuffer | Uint8Array): Promise<string> {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  const digest = await crypto.subtle.digest('SHA-256', bytes as BufferSource);
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function computeFastFingerprint(file: File): Promise<string> {
+  const sampleSize = 64 * 1024; // 64 KB head + mid + tail
+  const parts: Uint8Array[] = [];
+  const meta = new TextEncoder().encode(`${file.size}:${file.lastModified}:${file.type}:`);
+  parts.push(meta);
+
+  if (file.size <= sampleSize * 3) {
+    parts.push(new Uint8Array(await file.arrayBuffer()));
+  } else {
+    const head = new Uint8Array(await file.slice(0, sampleSize).arrayBuffer());
+    const midStart = Math.floor(file.size / 2 - sampleSize / 2);
+    const mid = new Uint8Array(await file.slice(midStart, midStart + sampleSize).arrayBuffer());
+    const tail = new Uint8Array(await file.slice(file.size - sampleSize).arrayBuffer());
+    parts.push(head, mid, tail);
+  }
+
+  const totalLen = parts.reduce((acc, p) => acc + p.byteLength, 0);
+  const combined = new Uint8Array(totalLen);
+  let offset = 0;
+  for (const p of parts) {
+    combined.set(p, offset);
+    offset += p.byteLength;
+  }
+  return sha256Hex(combined);
+}
+
+async function readMagicHeaderHex(file: File): Promise<string> {
+  const slice = file.slice(0, 16);
+  const buf = new Uint8Array(await slice.arrayBuffer());
+  return Array.from(buf, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function hasLeadingZeroBits(bytes: Uint8Array, bits: number): boolean {
+  const fullBytes = Math.floor(bits / 8);
+  const remBits = bits % 8;
+  for (let i = 0; i < fullBytes; i++) {
+    if (bytes[i] !== 0) return false;
+  }
+  if (remBits > 0) {
+    const mask = 0xff << (8 - remBits);
+    if ((bytes[fullBytes] & mask) !== 0) return false;
+  }
+  return true;
+}
+
+async function solvePow(nonce: string, ts: number, difficulty: number): Promise<string> {
+  const enc = new TextEncoder();
+  const prefix = `${nonce}:${ts}:`;
+  for (let i = 0; i < 2_000_000; i++) {
+    const candidate = i.toString(36);
+    const digest = new Uint8Array(
+      await crypto.subtle.digest('SHA-256', enc.encode(prefix + candidate))
+    );
+    if (hasLeadingZeroBits(digest, difficulty)) {
+      return candidate;
+    }
+  }
+  throw new Error('Could not solve admission challenge');
+}
+
+// Google Drive requires resumable chunks to be exact multiples of 256 KB
+const GRANULARITY = 256 * 1024;
+const MIN_CHUNK = 512 * 1024;          // 512 KB on weak mobile connections
+const INITIAL_CHUNK = 8 * 1024 * 1024; // 8 MB balanced starting point
+const MAX_CHUNK = 128 * 1024 * 1024;   // 128 MB on fast fiber (zero artificial throttle)
+
+function alignTo256KB(bytes: number): number {
+  const aligned = Math.floor(bytes / GRANULARITY) * GRANULARITY;
+  return Math.max(MIN_CHUNK, Math.min(MAX_CHUNK, aligned));
+}
+
+function parseRangeEnd(rangeHeader: string | null): number | null {
+  if (!rangeHeader) return null;
+  const match = /bytes=0-(\d+)/i.exec(rangeHeader);
+  if (!match) return null;
+  return parseInt(match[1], 10);
+}
+
+interface WorkerCommand {
+  type: 'prepare' | 'upload' | 'pause';
+  file?: File;
+  challenge?: { nonce: string; ts: number; difficulty: number };
+  sessionUri?: string;
+  startOffset?: number;
+}
+
+let isPaused = false;
+let currentAbort: AbortController | null = null;
+
+async function probeServerOffset(sessionUri: string, totalSize: number): Promise<number | null> {
+  try {
+    const res = await fetch(sessionUri, {
+      method: 'PUT',
+      headers: {
+        'Content-Range': `bytes */${totalSize}`,
+      },
+    });
+    if (res.status === 200 || res.status === 201) {
+      return totalSize;
+    }
+    if (res.status === 308) {
+      const end = parseRangeEnd(res.headers.get('Range') || res.headers.get('range'));
+      return end !== null ? end + 1 : 0;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
+  const msg = event.data;
+
+  if (msg.type === 'pause') {
+    isPaused = true;
+    currentAbort?.abort();
+    return;
+  }
+
+  if (msg.type === 'prepare' && msg.file && msg.challenge) {
+    try {
+      self.postMessage({ type: 'stage', stage: 'verifying' });
+      const headerHex = await readMagicHeaderHex(msg.file);
+      const fingerprint = await computeFastFingerprint(msg.file);
+      self.postMessage({ type: 'stage', stage: 'hashing' });
+      const solution = await solvePow(
+        msg.challenge.nonce,
+        msg.challenge.ts,
+        msg.challenge.difficulty
+      );
+      self.postMessage({
+        type: 'prepared',
+        headerHex,
+        fingerprint,
+        powSolution: solution,
+      });
+    } catch (err) {
+      self.postMessage({
+        type: 'error',
+        error: err instanceof Error ? err.message : 'Preparation failed',
+      });
+    }
+    return;
+  }
+
+  if (msg.type === 'upload' && msg.file && msg.sessionUri) {
+    isPaused = false;
+    const file = msg.file;
+    const sessionUri = msg.sessionUri;
+    const totalSize = file.size;
+    let offset = Math.max(0, msg.startOffset || 0);
+    let chunkSize = INITIAL_CHUNK;
+    let retries = 0;
+
+    // Reconcile server offset if resuming an existing session
+    if (offset > 0) {
+      const serverOffset = await probeServerOffset(sessionUri, totalSize);
+      if (serverOffset === totalSize) {
+        self.postMessage({
+          type: 'completed',
+          uploadedBytes: totalSize,
+          fileId: undefined,
+        });
+        return;
+      }
+      if (serverOffset !== null) {
+        offset = serverOffset;
+      }
+    }
+
+    const startedAt = performance.now();
+    let smoothedSpeed = 0;
+
+    while (offset < totalSize) {
+      if (isPaused) {
+        self.postMessage({ type: 'paused', uploadedBytes: offset, chunkBytes: chunkSize });
+        return;
+      }
+
+      const end = Math.min(totalSize, offset + chunkSize);
+      const slice = file.slice(offset, end);
+      const chunkLen = end - offset;
+      const chunkStart = performance.now();
+      currentAbort = new AbortController();
+
+      try {
+        const res = await fetch(sessionUri, {
+          method: 'PUT',
+          headers: {
+            'Content-Range': `bytes ${offset}-${end - 1}/${totalSize}`,
+            'Content-Type': file.type || 'application/octet-stream',
+          },
+          body: slice,
+          signal: currentAbort.signal,
+        });
+
+        const elapsedSec = Math.max(0.05, (performance.now() - chunkStart) / 1000);
+        const instantSpeed = chunkLen / elapsedSec;
+        smoothedSpeed = smoothedSpeed === 0 ? instantSpeed : smoothedSpeed * 0.65 + instantSpeed * 0.35;
+
+        if (res.status === 200 || res.status === 201) {
+          let fileId: string | undefined;
+          try {
+            const json = await res.json();
+            fileId = json?.id;
+          } catch {
+            // ignore
+          }
+          self.postMessage({
+            type: 'completed',
+            uploadedBytes: totalSize,
+            speedBps: smoothedSpeed,
+            chunkBytes: chunkSize,
+            fileId,
+          });
+          return;
+        }
+
+        if (res.status === 308) {
+          retries = 0;
+          const rangeEnd = parseRangeEnd(res.headers.get('Range') || res.headers.get('range'));
+          offset = rangeEnd !== null ? rangeEnd + 1 : end;
+
+          // AIMD: scale chunk size up on fast clean chunks toward native max speed
+          if (elapsedSec < 1.5 && chunkSize < MAX_CHUNK) {
+            chunkSize = alignTo256KB(chunkSize * 2);
+          } else if (elapsedSec > 8 && chunkSize > MIN_CHUNK) {
+            chunkSize = alignTo256KB(chunkSize / 2);
+          }
+
+          const remaining = Math.max(0, totalSize - offset);
+          const etaSeconds = smoothedSpeed > 0 ? remaining / smoothedSpeed : null;
+          self.postMessage({
+            type: 'progress',
+            uploadedBytes: offset,
+            speedBps: smoothedSpeed,
+            chunkBytes: chunkSize,
+            etaSeconds,
+          });
+          continue;
+        }
+
+        // Session expired / invalid
+        if (res.status === 404 || res.status === 410) {
+          self.postMessage({
+            type: 'session_expired',
+            error: 'Upload session expired. Starting a fresh session.',
+          });
+          return;
+        }
+
+        // Transient server/rate limit errors — multiplicative backoff
+        if (res.status === 429 || res.status >= 500) {
+          throw new Error(`Temporary Google Drive status (${res.status})`);
+        }
+
+        const errText = await res.text().catch(() => '');
+        self.postMessage({
+          type: 'error',
+          error: `Upload rejected (${res.status}): ${errText.slice(0, 140)}`,
+        });
+        return;
+      } catch (err) {
+        if (isPaused) {
+          self.postMessage({ type: 'paused', uploadedBytes: offset, chunkBytes: chunkSize });
+          return;
+        }
+        retries += 1;
+        if (retries > 6) {
+          self.postMessage({
+            type: 'error',
+            error: err instanceof Error ? err.message : 'Network interrupted after retries',
+            uploadedBytes: offset,
+          });
+          return;
+        }
+
+        // AIMD multiplicative decrease on failure + exponential jitter backoff
+        chunkSize = alignTo256KB(chunkSize / 2);
+        const backoffMs = Math.min(12_000, 500 * Math.pow(2, retries - 1) + Math.random() * 400);
+        await new Promise(r => setTimeout(r, backoffMs));
+
+        // Reconcile authoritative byte offset from Google Drive
+        const serverOffset = await probeServerOffset(sessionUri, totalSize);
+        if (serverOffset === totalSize) {
+          const totalElapsed = Math.max(0.1, (performance.now() - startedAt) / 1000);
+          self.postMessage({
+            type: 'completed',
+            uploadedBytes: totalSize,
+            speedBps: totalSize / totalElapsed,
+            chunkBytes: chunkSize,
+          });
+          return;
+        }
+        if (serverOffset !== null) {
+          offset = serverOffset;
+        }
+
+        self.postMessage({
+          type: 'progress',
+          uploadedBytes: offset,
+          speedBps: smoothedSpeed,
+          chunkBytes: chunkSize,
+          etaSeconds: null,
+        });
+      }
+    }
+  }
+};

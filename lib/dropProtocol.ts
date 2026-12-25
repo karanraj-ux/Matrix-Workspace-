@@ -1,0 +1,396 @@
+import crypto from 'node:crypto';
+
+// ---------------------------------------------------------------------------
+// Stateless Envelope Encryption (AES-256-GCM)
+// Uses DROP_MASTER_KEY from server env; ephemeral fallback only for local preview
+// ---------------------------------------------------------------------------
+
+const globalForKey = globalThis as typeof globalThis & { __dsEphemeralKey?: Buffer };
+
+function getMasterKey(): { key: Buffer; isPersistent: boolean } {
+  const envKey = process.env.DROP_MASTER_KEY;
+  if (envKey && envKey.trim().length >= 16) {
+    const derived = crypto.createHash('sha256').update(envKey.trim()).digest();
+    return { key: derived, isPersistent: true };
+  }
+  if (!globalForKey.__dsEphemeralKey) {
+    globalForKey.__dsEphemeralKey = crypto.randomBytes(32);
+  }
+  return { key: globalForKey.__dsEphemeralKey, isPersistent: false };
+}
+
+export interface SealedCapabilityPayload {
+  v: 1;
+  id: string;
+  label: string;
+  folderId: string;
+  folderName: string;
+  maxBytes: number;
+  allowText: boolean;
+  epoch: number;
+  createdAt: number;
+  /** Either an offline refresh_token OR a temporary owner access_token */
+  credType: 'refresh' | 'access';
+  cred: string;
+  /** Optional owner hint for logging/verification only */
+  ownerEmail?: string;
+}
+
+export function isPersistentKeyConfigured(): boolean {
+  return getMasterKey().isPersistent;
+}
+
+export function isOfflineOAuthConfigured(): boolean {
+  return Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
+}
+
+export function sealCapability(payload: SealedCapabilityPayload): string {
+  const { key } = getMasterKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(Buffer.from('driveshield-drop-v1'));
+  const plaintext = Buffer.from(JSON.stringify(payload), 'utf8');
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return [iv, tag, encrypted].map(buf => buf.toString('base64url')).join('.');
+}
+
+export function unsealCapability(token: string): SealedCapabilityPayload | null {
+  try {
+    if (!token || typeof token !== 'string' || token.length > 4096) return null;
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const [ivB64, tagB64, dataB64] = parts;
+    const iv = Buffer.from(ivB64, 'base64url');
+    const tag = Buffer.from(tagB64, 'base64url');
+    const data = Buffer.from(dataB64, 'base64url');
+    if (iv.length !== 12 || tag.length !== 16 || data.length === 0) return null;
+
+    const { key } = getMasterKey();
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAAD(Buffer.from('driveshield-drop-v1'));
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
+    const parsed = JSON.parse(decrypted.toString('utf8')) as SealedCapabilityPayload;
+
+    if (
+      parsed.v !== 1 ||
+      !isValidDriveId(parsed.folderId) ||
+      typeof parsed.cred !== 'string' ||
+      !parsed.cred
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Input validation & filename sanitization
+// ---------------------------------------------------------------------------
+
+export function isValidDriveId(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-zA-Z0-9_-]{6,200}$/.test(value);
+}
+
+export function sanitizeFilename(raw: unknown, fallback = 'upload.bin'): string {
+  if (typeof raw !== 'string') return fallback;
+  const base = raw.split(/[/\\]/).pop() || fallback;
+  const clean = base.replace(/[\x00-\x1f\x7f<>:"|?*]/g, '_').trim().slice(0, 180);
+  if (!clean || clean === '.' || clean === '..') return fallback;
+  return clean;
+}
+
+export function isAllowedCallerOrigin(origin: string | undefined, hostHeader: string | undefined): string | null {
+  if (!origin) return null;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (hostHeader && parsed.host.toLowerCase() === hostHeader.toLowerCase()) {
+      return parsed.origin;
+    }
+    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+      return parsed.origin;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// Reject obviously spoofed executable headers (PE/MZ, ELF, Mach-O)
+export function hasBlockedExecutableSignature(headerHex: string | undefined): boolean {
+  if (!headerHex || typeof headerHex !== 'string') return false;
+  const hex = headerHex.trim().toLowerCase().replace(/[^0-9a-f]/g, '');
+  if (hex.startsWith('4d5a')) return true; // Windows PE / EXE / DLL
+  if (hex.startsWith('7f454c46')) return true; // Linux ELF
+  if (hex.startsWith('feedface') || hex.startsWith('feedfacf') || hex.startsWith('cafebabe')) {
+    return true; // Mach-O / fat binary
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive Proof-of-Work (SHA-256 Hashcash, lightweight for humans)
+// ---------------------------------------------------------------------------
+
+const POW_DIFFICULTY_BITS = 12; // ~4096 hashes (~10-40ms in browser worker)
+
+export function createPowChallenge(linkId: string): { nonce: string; difficulty: number; ts: number; sig: string } {
+  const { key } = getMasterKey();
+  const nonce = crypto.randomBytes(12).toString('base64url');
+  const ts = Date.now();
+  const sig = crypto
+    .createHmac('sha256', key)
+    .update(`${linkId}:${nonce}:${ts}:${POW_DIFFICULTY_BITS}`)
+    .digest('base64url');
+  return { nonce, difficulty: POW_DIFFICULTY_BITS, ts, sig };
+}
+
+function hasLeadingZeroBits(buf: Buffer, bits: number): boolean {
+  const fullBytes = Math.floor(bits / 8);
+  const remBits = bits % 8;
+  for (let i = 0; i < fullBytes; i++) {
+    if (buf[i] !== 0) return false;
+  }
+  if (remBits > 0) {
+    const mask = 0xff << (8 - remBits);
+    if ((buf[fullBytes] & mask) !== 0) return false;
+  }
+  return true;
+}
+
+export function verifyPowSolution(
+  linkId: string,
+  challenge: { nonce?: string; ts?: number; difficulty?: number; sig?: string; solution?: string }
+): boolean {
+  try {
+    if (
+      !challenge?.nonce ||
+      !challenge?.sig ||
+      typeof challenge.ts !== 'number' ||
+      typeof challenge.solution !== 'string'
+    ) {
+      return false;
+    }
+    const ageMs = Date.now() - challenge.ts;
+    if (ageMs < -5000 || ageMs > 10 * 60 * 1000) return false;
+
+    const { key } = getMasterKey();
+    const expectedSig = crypto
+      .createHmac('sha256', key)
+      .update(`${linkId}:${challenge.nonce}:${challenge.ts}:${POW_DIFFICULTY_BITS}`)
+      .digest('base64url');
+
+    const a = Buffer.from(challenge.sig);
+    const b = Buffer.from(expectedSig);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+
+    const digest = crypto
+      .createHash('sha256')
+      .update(`${challenge.nonce}:${challenge.ts}:${challenge.solution}`)
+      .digest();
+    return hasLeadingZeroBits(digest, POW_DIFFICULTY_BITS);
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Sliding-window in-memory token bucket rate limiter
+// ---------------------------------------------------------------------------
+
+interface BucketEntry {
+  count: number;
+  windowStart: number;
+}
+
+const rateBuckets = new Map<string, BucketEntry>();
+
+export function checkRateLimit(bucketKey: string, maxRequests = 25, windowMs = 60_000): boolean {
+  const now = Date.now();
+  const hashKey = crypto.createHash('sha256').update(bucketKey).digest('hex').slice(0, 24);
+  const current = rateBuckets.get(hashKey);
+  if (!current || now - current.windowStart > windowMs) {
+    rateBuckets.set(hashKey, { count: 1, windowStart: now });
+    if (rateBuckets.size > 5000) {
+      for (const [k, v] of rateBuckets.entries()) {
+        if (now - v.windowStart > windowMs * 2) rateBuckets.delete(k);
+      }
+    }
+    return true;
+  }
+  if (current.count >= maxRequests) return false;
+  current.count += 1;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Google OAuth & Drive API helpers (Zero file bytes pass through our server)
+// ---------------------------------------------------------------------------
+
+export async function resolveOwnerAccessToken(cap: SealedCapabilityPayload): Promise<string> {
+  if (cap.credType === 'access') {
+    return cap.cred;
+  }
+  const clientId = process.env.GOOGLE_CLIENT_ID;
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+  if (!clientId || !clientSecret) {
+    throw new Error('Server offline OAuth credentials are not configured');
+  }
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      refresh_token: cap.cred,
+      grant_type: 'refresh_token',
+    }).toString(),
+  });
+  if (!res.ok) {
+    throw new Error('Owner Google authorization has expired or been revoked');
+  }
+  const data = (await res.json()) as { access_token?: string };
+  if (!data.access_token) {
+    throw new Error('Failed to refresh owner access token');
+  }
+  return data.access_token;
+}
+
+export async function checkLinkNotRevoked(accessToken: string, linkId: string, tokenEpoch: number): Promise<boolean> {
+  try {
+    const q = encodeURIComponent(`name = 'driveshield_drop_links.json' and trashed = false`);
+    const findRes = await fetch(
+      `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=${q}&fields=files(id)&pageSize=1`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    if (!findRes.ok) return true; // fail open only if transient appData read error, while auth check still guards
+    const findData = (await findRes.json()) as { files?: Array<{ id: string }> };
+    const fileId = findData.files?.[0]?.id;
+    if (!fileId) return true;
+    const contentRes = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    if (!contentRes.ok) return true;
+    const reg = (await contentRes.json()) as { epochs?: Record<string, number> };
+    const currentEpoch = reg?.epochs?.[linkId];
+    if (typeof currentEpoch === 'number' && currentEpoch > tokenEpoch) {
+      return false;
+    }
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+export async function findBlindDuplicateByDigest(
+  accessToken: string,
+  folderId: string,
+  fastFingerprint: string
+): Promise<{ exists: boolean; fileId?: string }> {
+  if (!/^[a-f0-9]{16,128}$/i.test(fastFingerprint)) return { exists: false };
+  try {
+    const q = encodeURIComponent(
+      `'${folderId}' in parents and trashed = false and appProperties has { key='ds_fp' and value='${fastFingerprint.slice(0, 64)}' }`
+    );
+    const res = await fetch(
+      `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id)&pageSize=1`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    if (!res.ok) return { exists: false };
+    const data = (await res.json()) as { files?: Array<{ id: string }> };
+    if (data.files?.[0]?.id) {
+      return { exists: true, fileId: data.files[0].id };
+    }
+    return { exists: false };
+  } catch {
+    return { exists: false };
+  }
+}
+
+export async function createDriveResumableSession(params: {
+  accessToken: string;
+  folderId: string;
+  fileName: string;
+  mimeType: string;
+  fileSize: number;
+  origin: string;
+  fastFingerprint?: string;
+}): Promise<string> {
+  const { accessToken, folderId, fileName, mimeType, fileSize, origin, fastFingerprint } = params;
+  const appProperties: Record<string, string> = { ds_source: 'blind_drop' };
+  if (fastFingerprint && /^[a-f0-9]{16,128}$/i.test(fastFingerprint)) {
+    appProperties.ds_fp = fastFingerprint.slice(0, 64);
+  }
+
+  const res = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,size',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': mimeType || 'application/octet-stream',
+        'X-Upload-Content-Length': String(fileSize),
+        Origin: origin,
+      },
+      body: JSON.stringify({
+        name: fileName,
+        parents: [folderId],
+        appProperties,
+      }),
+    }
+  );
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Drive upload init failed (${res.status}): ${errText.slice(0, 120)}`);
+  }
+
+  const location = res.headers.get('location') || res.headers.get('Location');
+  if (!location) {
+    throw new Error('Google Drive did not return a resumable session URI');
+  }
+  return location;
+}
+
+export async function uploadTextNoteToDrive(params: {
+  accessToken: string;
+  folderId: string;
+  title: string;
+  content: string;
+}): Promise<{ id: string; name: string }> {
+  const safeName = sanitizeFilename(`${params.title || 'drop_note'}.txt`, 'drop_note.txt');
+  const boundary = 'ds_note_' + crypto.randomBytes(6).toString('hex');
+  const metadata = JSON.stringify({
+    name: safeName,
+    parents: [params.folderId],
+    mimeType: 'text/plain',
+    appProperties: { ds_source: 'blind_drop_note' },
+  });
+  const body =
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n` +
+    `--${boundary}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n${params.content}\r\n` +
+    `--${boundary}--`;
+
+  const res = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body,
+    }
+  );
+
+  if (!res.ok) {
+    throw new Error(`Failed to save text note (${res.status})`);
+  }
+  return (await res.json()) as { id: string; name: string };
+}

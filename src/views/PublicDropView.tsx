@@ -1,0 +1,735 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  FileUp,
+  Pause,
+  Play,
+  Send,
+  AlertCircle,
+  RotateCcw,
+} from 'lucide-react';
+import type { UploadProgressState } from '../types/app';
+import {
+  listPendingJournalEntries,
+  loadJournalEntry,
+  makeJournalKey,
+  removeJournalEntry,
+  saveJournalEntry,
+  type ResumeJournalEntry,
+} from '../services/resumeJournal';
+import { formatBytes, formatEta, formatSpeed } from '../utils/formatters';
+
+interface PublicDropMeta {
+  id: string;
+  label: string;
+  maxBytes: number;
+  allowText: boolean;
+  createdAt: number;
+  isOfflineCapable: boolean;
+  challenge: {
+    nonce: string;
+    difficulty: number;
+    ts: number;
+    sig: string;
+  };
+}
+
+interface PublicDropViewProps {
+  token: string;
+  onGoHome: () => void;
+}
+
+async function hashTokenShort(token: string): Promise<string> {
+  const bytes = new TextEncoder().encode(token);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest).slice(0, 8), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome }) => {
+  const [meta, setMeta] = useState<PublicDropMeta | null>(null);
+  const [metaError, setMetaError] = useState<string | null>(null);
+  const [isLoadingMeta, setIsLoadingMeta] = useState(true);
+  const [isDragging, setIsDragging] = useState(false);
+  const [tokenHash, setTokenHash] = useState('');
+  const [pendingResumes, setPendingResumes] = useState<ResumeJournalEntry[]>([]);
+
+  const [upload, setUpload] = useState<UploadProgressState>({
+    status: 'idle',
+    fileName: '',
+    fileSize: 0,
+    uploadedBytes: 0,
+    speedBps: 0,
+    chunkBytes: 8 * 1024 * 1024,
+    etaSeconds: null,
+  });
+
+  // Note state
+  const [noteTitle, setNoteTitle] = useState('');
+  const [noteContent, setNoteContent] = useState('');
+  const [noteStatus, setNoteStatus] = useState<'idle' | 'sending' | 'sent' | 'error'>('idle');
+  const [noteError, setNoteError] = useState<string | null>(null);
+
+  const workerRef = useRef<Worker | null>(null);
+  const activeFileRef = useRef<File | null>(null);
+  const activeSessionRef = useRef<{ uri: string; journalKey: string; fingerprint: string } | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const fetchMeta = async (): Promise<PublicDropMeta | null> => {
+    const res = await fetch('/api/drop/meta', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'Drop link unavailable.');
+    }
+    return data as PublicDropMeta;
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    setIsLoadingMeta(true);
+    setMetaError(null);
+
+    Promise.all([fetchMeta(), hashTokenShort(token)])
+      .then(async ([loadedMeta, h]) => {
+        if (cancelled) return;
+        setMeta(loadedMeta);
+        setTokenHash(h);
+        const pending = await listPendingJournalEntries(h);
+        if (!cancelled) setPendingResumes(pending);
+      })
+      .catch(err => {
+        if (!cancelled) setMetaError(err instanceof Error ? err.message : 'Link unavailable.');
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingMeta(false);
+      });
+
+    return () => {
+      cancelled = true;
+      workerRef.current?.terminate();
+      workerRef.current = null;
+    };
+  }, [token]);
+
+  const ensureWorker = (): Worker => {
+    if (!workerRef.current) {
+      workerRef.current = new Worker(new URL('../workers/uploadWorker.ts', import.meta.url), {
+        type: 'module',
+      });
+    }
+    return workerRef.current;
+  };
+
+  const startFileUpload = async (file: File) => {
+    if (!meta) return;
+    if (file.size === 0) {
+      setUpload(prev => ({
+        ...prev,
+        status: 'error',
+        fileName: file.name,
+        message: 'Empty files cannot be uploaded.',
+      }));
+      return;
+    }
+    if (file.size > meta.maxBytes) {
+      setUpload(prev => ({
+        ...prev,
+        status: 'error',
+        fileName: file.name,
+        fileSize: file.size,
+        message: `File exceeds the ${formatBytes(meta.maxBytes)} limit for this link.`,
+      }));
+      return;
+    }
+
+    activeFileRef.current = file;
+    const worker = ensureWorker();
+
+    setUpload({
+      status: 'verifying',
+      fileName: file.name,
+      fileSize: file.size,
+      uploadedBytes: 0,
+      speedBps: 0,
+      chunkBytes: 8 * 1024 * 1024,
+      etaSeconds: null,
+    });
+
+    // Always grab a fresh challenge for each new transfer
+    let activeMeta = meta;
+    try {
+      const refreshed = await fetchMeta();
+      if (refreshed) {
+        activeMeta = refreshed;
+        setMeta(refreshed);
+      }
+    } catch (err) {
+      setUpload(prev => ({
+        ...prev,
+        status: 'error',
+        message: err instanceof Error ? err.message : 'Link is no longer available.',
+      }));
+      return;
+    }
+
+    worker.onmessage = async (ev: MessageEvent<any>) => {
+      const msg = ev.data;
+
+      if (msg.type === 'stage') {
+        setUpload(prev => ({ ...prev, status: msg.stage }));
+        return;
+      }
+
+      if (msg.type === 'prepared') {
+        const { headerHex, fingerprint, powSolution } = msg;
+        const jKey = await makeJournalKey(tokenHash || (await hashTokenShort(token)), fingerprint);
+
+        // Check crash-safe IndexedDB journal for an existing resumable Drive session
+        const existingJournal = await loadJournalEntry(jKey);
+        if (existingJournal && existingJournal.sessionUri && existingJournal.fileSize === file.size) {
+          activeSessionRef.current = {
+            uri: existingJournal.sessionUri,
+            journalKey: jKey,
+            fingerprint,
+          };
+          setUpload(prev => ({
+            ...prev,
+            status: 'uploading',
+            uploadedBytes: existingJournal.uploadedBytes,
+            message: 'Resuming previous upload...',
+          }));
+          worker.postMessage({
+            type: 'upload',
+            file,
+            sessionUri: existingJournal.sessionUri,
+            startOffset: existingJournal.uploadedBytes,
+          });
+          return;
+        }
+
+        // Request a new single-use Origin-bound resumable upload session
+        setUpload(prev => ({ ...prev, status: 'requesting_session' }));
+        try {
+          const res = await fetch('/api/drop/session', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              token,
+              fileName: file.name,
+              fileSize: file.size,
+              mimeType: file.type || 'application/octet-stream',
+              headerHex,
+              fastFingerprint: fingerprint,
+              pow: { ...activeMeta.challenge, solution: powSolution },
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            throw new Error(data.error || 'Could not start upload session.');
+          }
+
+          if (data.deduplicated) {
+            await removeJournalEntry(jKey);
+            setUpload({
+              status: 'completed',
+              fileName: file.name,
+              fileSize: file.size,
+              uploadedBytes: file.size,
+              speedBps: 0,
+              chunkBytes: 0,
+              etaSeconds: 0,
+              deduplicated: true,
+              fileId: data.fileId,
+              sha256: fingerprint.slice(0, 16),
+            });
+            return;
+          }
+
+          activeSessionRef.current = {
+            uri: data.sessionUri,
+            journalKey: jKey,
+            fingerprint,
+          };
+          await saveJournalEntry({
+            key: jKey,
+            tokenHash: tokenHash || (await hashTokenShort(token)),
+            fingerprint,
+            fileName: file.name,
+            fileSize: file.size,
+            mimeType: file.type || 'application/octet-stream',
+            sessionUri: data.sessionUri,
+            uploadedBytes: 0,
+            updatedAt: Date.now(),
+          });
+
+          setUpload(prev => ({ ...prev, status: 'uploading', message: undefined }));
+          worker.postMessage({
+            type: 'upload',
+            file,
+            sessionUri: data.sessionUri,
+            startOffset: 0,
+          });
+        } catch (err) {
+          setUpload(prev => ({
+            ...prev,
+            status: 'error',
+            message: err instanceof Error ? err.message : 'Session initialization failed.',
+          }));
+        }
+        return;
+      }
+
+      if (msg.type === 'progress') {
+        setUpload(prev => ({
+          ...prev,
+          status: 'uploading',
+          uploadedBytes: msg.uploadedBytes,
+          speedBps: msg.speedBps || prev.speedBps,
+          chunkBytes: msg.chunkBytes || prev.chunkBytes,
+          etaSeconds: msg.etaSeconds ?? prev.etaSeconds,
+          message: undefined,
+        }));
+        if (activeSessionRef.current) {
+          saveJournalEntry({
+            key: activeSessionRef.current.journalKey,
+            tokenHash,
+            fingerprint: activeSessionRef.current.fingerprint,
+            fileName: file.name,
+            fileSize: file.size,
+            mimeType: file.type || 'application/octet-stream',
+            sessionUri: activeSessionRef.current.uri,
+            uploadedBytes: msg.uploadedBytes,
+            updatedAt: Date.now(),
+          });
+        }
+        return;
+      }
+
+      if (msg.type === 'paused') {
+        setUpload(prev => ({
+          ...prev,
+          status: 'paused',
+          uploadedBytes: msg.uploadedBytes ?? prev.uploadedBytes,
+          chunkBytes: msg.chunkBytes ?? prev.chunkBytes,
+          message: 'Paused — safe to resume',
+        }));
+        return;
+      }
+
+      if (msg.type === 'session_expired') {
+        if (activeSessionRef.current) {
+          await removeJournalEntry(activeSessionRef.current.journalKey);
+          activeSessionRef.current = null;
+        }
+        startFileUpload(file);
+        return;
+      }
+
+      if (msg.type === 'completed') {
+        const fp = activeSessionRef.current?.fingerprint || '';
+        if (activeSessionRef.current) {
+          await removeJournalEntry(activeSessionRef.current.journalKey);
+        }
+        setPendingResumes(await listPendingJournalEntries(tokenHash));
+        setUpload(prev => ({
+          ...prev,
+          status: 'completed',
+          uploadedBytes: file.size,
+          speedBps: msg.speedBps || prev.speedBps,
+          chunkBytes: msg.chunkBytes || prev.chunkBytes,
+          etaSeconds: 0,
+          sha256: fp.slice(0, 16),
+          fileId: msg.fileId,
+          message: undefined,
+        }));
+        return;
+      }
+
+      if (msg.type === 'error') {
+        setUpload(prev => ({
+          ...prev,
+          status: 'error',
+          uploadedBytes: msg.uploadedBytes ?? prev.uploadedBytes,
+          message: msg.error || 'Upload failed.',
+        }));
+      }
+    };
+
+    worker.postMessage({
+      type: 'prepare',
+      file,
+      challenge: activeMeta.challenge,
+    });
+  };
+
+  const handlePause = () => {
+    workerRef.current?.postMessage({ type: 'pause' });
+  };
+
+  const handleResume = () => {
+    if (activeFileRef.current && activeSessionRef.current) {
+      const worker = ensureWorker();
+      setUpload(prev => ({ ...prev, status: 'uploading', message: 'Resuming...' }));
+      worker.postMessage({
+        type: 'upload',
+        file: activeFileRef.current,
+        sessionUri: activeSessionRef.current.uri,
+        startOffset: upload.uploadedBytes,
+      });
+    } else if (activeFileRef.current) {
+      startFileUpload(activeFileRef.current);
+    }
+  };
+
+  const handleSendNote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!meta || !noteContent.trim()) return;
+    setNoteStatus('sending');
+    setNoteError(null);
+
+    try {
+      const activeMeta = (await fetchMeta()) || meta;
+      const noteWorker = new Worker(new URL('../workers/uploadWorker.ts', import.meta.url), {
+        type: 'module',
+      });
+      const powSolution = await new Promise<string>((resolve, reject) => {
+        noteWorker.onmessage = (ev: MessageEvent<any>) => {
+          if (ev.data.type === 'prepared') {
+            noteWorker.terminate();
+            resolve(ev.data.powSolution);
+          } else if (ev.data.type === 'error') {
+            noteWorker.terminate();
+            reject(new Error(ev.data.error));
+          }
+        };
+        noteWorker.onerror = () => {
+          noteWorker.terminate();
+          reject(new Error('Verification worker failed'));
+        };
+        noteWorker.postMessage({
+          type: 'prepare',
+          file: new File(['note'], 'note.txt', { type: 'text/plain' }),
+          challenge: activeMeta.challenge,
+        });
+      });
+
+      const res = await fetch('/api/drop/note', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          token,
+          title: noteTitle.trim(),
+          content: noteContent,
+          pow: { ...activeMeta.challenge, solution: powSolution },
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not send note.');
+      setNoteStatus('sent');
+      setNoteTitle('');
+      setNoteContent('');
+    } catch (err) {
+      setNoteStatus('error');
+      setNoteError(err instanceof Error ? err.message : 'Failed to send note.');
+    }
+  };
+
+  const progressPct =
+    upload.fileSize > 0 ? Math.min(100, Math.round((upload.uploadedBytes / upload.fileSize) * 100)) : 0;
+
+  return (
+    <div className="min-h-screen bg-[#F8FAFC] flex flex-col">
+      <header className="border-b border-slate-200 bg-white px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+        <button
+          onClick={onGoHome}
+          className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+        >
+          DriveShield
+        </button>
+        <span className="text-xs text-slate-500 whitespace-nowrap shrink-0">
+          Upload-only link
+        </span>
+      </header>
+
+      <main className="flex-1 w-full max-w-xl mx-auto px-4 sm:px-6 py-10 sm:py-14 space-y-6">
+        {isLoadingMeta ? (
+          <div className="bg-white border border-slate-200 rounded-xl p-8 space-y-3">
+            <div className="h-6 w-1/2 bg-slate-100 rounded animate-pulse" />
+            <div className="h-4 w-3/4 bg-slate-100 rounded animate-pulse" />
+          </div>
+        ) : metaError || !meta ? (
+          <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-4">
+            <AlertCircle className="w-8 h-8 text-red-600 mx-auto" />
+            <div className="space-y-1">
+              <h1 className="text-xl font-semibold text-slate-900">Link unavailable</h1>
+              <p className="text-sm text-slate-600">{metaError || 'This drop link is invalid.'}</p>
+            </div>
+            <button
+              onClick={onGoHome}
+              className="px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors min-h-[40px]"
+            >
+              Go to DriveShield
+            </button>
+          </div>
+        ) : (
+          <>
+            <div className="space-y-1.5">
+              <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 text-balance">
+                {meta.label}
+              </h1>
+              <p className="text-sm text-slate-600 tabular-nums">
+                No sign-in required · Max {formatBytes(meta.maxBytes)} · You cannot view other files
+              </p>
+            </div>
+
+            {pendingResumes.length > 0 && upload.status === 'idle' && (
+              <div className="p-4 bg-blue-50 border border-blue-200 rounded-xl text-sm text-blue-900 flex items-start justify-between gap-3">
+                <div className="space-y-1">
+                  <p className="font-medium">Interrupted upload found</p>
+                  <p className="text-xs text-blue-800 tabular-nums">
+                    Re-select {pendingResumes[0].fileName} to resume from {formatBytes(pendingResumes[0].uploadedBytes)} of {formatBytes(pendingResumes[0].fileSize)}.
+                  </p>
+                </div>
+                <button
+                  onClick={() => fileInputRef.current?.click()}
+                  className="px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap shrink-0 min-h-[36px]"
+                >
+                  Select file
+                </button>
+              </div>
+            )}
+
+            {/* File Drop Zone */}
+            <div
+              onDragOver={e => {
+                e.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={e => {
+                e.preventDefault();
+                setIsDragging(false);
+                const dropped = e.dataTransfer.files?.[0];
+                if (dropped) startFileUpload(dropped);
+              }}
+              className={`bg-white border-2 border-dashed rounded-xl p-8 sm:p-10 text-center transition-colors ${
+                isDragging ? 'border-blue-700 bg-blue-50/40' : 'border-slate-300'
+              }`}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                className="hidden"
+                onChange={e => {
+                  const chosen = e.target.files?.[0];
+                  if (chosen) startFileUpload(chosen);
+                  e.target.value = '';
+                }}
+              />
+
+              {upload.status === 'idle' && (
+                <div className="space-y-4">
+                  <FileUp className="w-8 h-8 text-slate-400 mx-auto" />
+                  <div className="space-y-1">
+                    <p className="text-sm font-medium text-slate-900">
+                      Drop a file here, or choose from your device
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      Streams directly into the owner's Google Drive with automatic resume.
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => fileInputRef.current?.click()}
+                    className="px-5 py-2.5 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors min-h-[44px]"
+                  >
+                    Choose file
+                  </button>
+                </div>
+              )}
+
+              {(upload.status === 'verifying' ||
+                upload.status === 'hashing' ||
+                upload.status === 'requesting_session' ||
+                upload.status === 'uploading' ||
+                upload.status === 'paused') && (
+                <div className="space-y-4 text-left">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-slate-900 truncate">{upload.fileName}</p>
+                      <p className="text-xs text-slate-500 tabular-nums">
+                        {upload.status === 'verifying' && 'Checking file signature...'}
+                        {upload.status === 'hashing' && 'Preparing secure upload...'}
+                        {upload.status === 'requesting_session' && 'Connecting directly to Google Drive...'}
+                        {(upload.status === 'uploading' || upload.status === 'paused') &&
+                          `${formatBytes(upload.uploadedBytes)} of ${formatBytes(upload.fileSize)} (${progressPct}%)`}
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {upload.status === 'uploading' && (
+                        <button
+                          onClick={handlePause}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg min-h-[36px]"
+                        >
+                          <Pause className="w-3.5 h-3.5" />
+                          <span>Pause</span>
+                        </button>
+                      )}
+                      {upload.status === 'paused' && (
+                        <button
+                          onClick={handleResume}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg min-h-[36px]"
+                        >
+                          <Play className="w-3.5 h-3.5" />
+                          <span>Resume</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-blue-700 transition-all duration-150"
+                      style={{ width: `${progressPct}%` }}
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 font-mono tabular-nums">
+                    {upload.speedBps > 0 && <span>{formatSpeed(upload.speedBps)}</span>}
+                    {upload.speedBps > 0 && <span aria-hidden="true">·</span>}
+                    <span>Chunk {formatBytes(upload.chunkBytes)}</span>
+                    {upload.etaSeconds !== null && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>{formatEta(upload.etaSeconds)}</span>
+                      </>
+                    )}
+                  </div>
+                  {upload.message && <p className="text-xs text-slate-600">{upload.message}</p>}
+                </div>
+              )}
+
+              {upload.status === 'completed' && (
+                <div className="space-y-4">
+                  <CheckCircle2 className="w-9 h-9 text-emerald-600 mx-auto" />
+                  <div className="space-y-1">
+                    <p className="text-base font-semibold text-slate-900">
+                      {upload.deduplicated ? 'Already received' : 'Upload complete'}
+                    </p>
+                    <p className="text-sm text-slate-600 tabular-nums">
+                      {upload.fileName} · {formatBytes(upload.fileSize)}
+                    </p>
+                    {upload.sha256 && (
+                      <p className="text-xs text-slate-500 font-mono tabular-nums">
+                        Ref: {upload.sha256}
+                      </p>
+                    )}
+                  </div>
+                  <button
+                    onClick={() => {
+                      activeFileRef.current = null;
+                      activeSessionRef.current = null;
+                      setUpload({
+                        status: 'idle',
+                        fileName: '',
+                        fileSize: 0,
+                        uploadedBytes: 0,
+                        speedBps: 0,
+                        chunkBytes: 8 * 1024 * 1024,
+                        etaSeconds: null,
+                      });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg min-h-[40px]"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    <span>Send another file</span>
+                  </button>
+                </div>
+              )}
+
+              {upload.status === 'error' && (
+                <div className="space-y-4">
+                  <AlertCircle className="w-8 h-8 text-red-600 mx-auto" />
+                  <div className="space-y-1">
+                    <p className="text-sm font-semibold text-slate-900">Upload stopped</p>
+                    <p className="text-xs text-red-700">{upload.message}</p>
+                  </div>
+                  <div className="flex items-center justify-center gap-2">
+                    {activeFileRef.current && (
+                      <button
+                        onClick={handleResume}
+                        className="px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg min-h-[40px]"
+                      >
+                        Retry upload
+                      </button>
+                    )}
+                    <button
+                      onClick={() => fileInputRef.current?.click()}
+                      className="px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg min-h-[40px]"
+                    >
+                      Choose another file
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Optional Quick Text / Link Note */}
+            {meta.allowText && (
+              <form
+                onSubmit={handleSendNote}
+                className="bg-white border border-slate-200 rounded-xl p-5 space-y-3"
+              >
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-semibold text-slate-900">Or send a text note / link</h2>
+                  {noteStatus === 'sent' && (
+                    <span className="text-xs font-medium text-emerald-700">Saved to Drive</span>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  value={noteTitle}
+                  onChange={e => setNoteTitle(e.target.value)}
+                  maxLength={60}
+                  placeholder="Optional title"
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[40px]"
+                />
+                <textarea
+                  value={noteContent}
+                  onChange={e => {
+                    setNoteContent(e.target.value);
+                    if (noteStatus === 'sent') setNoteStatus('idle');
+                  }}
+                  rows={3}
+                  maxLength={200_000}
+                  placeholder="Paste text, a URL, or a short message..."
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 resize-y"
+                />
+                {noteError && <p className="text-xs text-red-700">{noteError}</p>}
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={!noteContent.trim() || noteStatus === 'sending'}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 rounded-lg transition-colors min-h-[40px]"
+                  >
+                    <Send className="w-4 h-4" />
+                    <span>{noteStatus === 'sending' ? 'Sending...' : 'Send note'}</span>
+                  </button>
+                </div>
+              </form>
+            )}
+          </>
+        )}
+      </main>
+
+      <footer className="py-6 text-center text-xs text-slate-500">
+        <a href="/privacy" className="hover:text-slate-800 transition-colors">Privacy Policy</a>
+        <span aria-hidden="true" className="mx-2">·</span>
+        <a href="/terms" className="hover:text-slate-800 transition-colors">Terms of Service</a>
+      </footer>
+    </div>
+  );
+};
