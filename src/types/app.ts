@@ -10,13 +10,40 @@ export interface HlcTimestamp {
 export interface ClipboardItem {
   id: string;
   content: string;
-  kind: 'text' | 'url' | 'code';
+  kind: 'text' | 'url' | 'code' | 'image';
   pinned: boolean;
   deleted?: boolean;
   deviceId: string;
   deviceLabel: string;
   hlc: HlcTimestamp;
   createdAt: number;
+  /** Optional Google Drive appDataFolder file ID for synced clipboard images */
+  imageFileId?: string;
+  imageMime?: string;
+  imageSize?: number;
+  imageName?: string;
+  imageWidth?: number;
+  imageHeight?: number;
+}
+
+export interface DirectTransferSignal {
+  id: string;
+  transferId: string;
+  fromDeviceId: string;
+  fromDeviceLabel: string;
+  toDeviceId: string;
+  kind: 'offer' | 'answer' | 'reject';
+  sdp?: string;
+  fileName?: string;
+  fileSize?: number;
+  mimeType?: string;
+  createdAt: number;
+}
+
+export interface OnlineDeviceInfo {
+  deviceId: string;
+  deviceLabel: string;
+  lastSeenAt: number;
 }
 
 export interface ClipboardDeviceRegister {
@@ -26,10 +53,16 @@ export interface ClipboardDeviceRegister {
   liveText: string;
   liveHlc: HlcTimestamp;
   items: Record<string, ClipboardItem>;
-  /** Rolling auto-history snapshots (up to 100 newest merged across devices) */
+  /** Rolling hot history (newest 50 entries for instant 1s sync) */
   history?: Record<string, ClipboardItem>;
+  /** Monthly archive shard filenames stored in appDataFolder (unlimited history) */
+  archivedShards?: string[];
   /** Personal laptop <-> phone file drops routed to DriveShield Inbox */
   deviceFiles?: Record<string, DeviceDropFileItem>;
+  /** Ephemeral direct-transfer handshakes stored in appDataFolder (no signaling server) */
+  directSignals?: Record<string, DirectTransferSignal>;
+  /** Last active heartbeat timestamp for fast device-to-device discovery */
+  lastSeenAt?: number;
   updatedAt: number;
 }
 
@@ -70,6 +103,18 @@ export interface DropLinkRecord {
   token: string;
   /** True if link includes offline refresh token so it works beyond 1h */
   isOfflineCapable: boolean;
+  /** Optional exact expiry deadline timestamp (ms) */
+  expiresAt?: number | null;
+  /** True if protected by a sender passcode */
+  hasPasscode?: boolean;
+  /** Optional max number of uploads allowed */
+  maxFiles?: number | null;
+  /** Optional max cumulative bytes allowed */
+  maxTotalBytes?: number | null;
+  /** Block duplicate files by fingerprint */
+  blockDuplicates?: boolean;
+  /** Require sender name and prefix uploaded filenames */
+  requireSenderName?: boolean;
 }
 
 export interface DropLinkRegistry {

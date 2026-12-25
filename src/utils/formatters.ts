@@ -43,14 +43,33 @@ export function formatExactTimestamp(timestamp: number | null): string {
   if (!timestamp) return '';
   try {
     const d = new Date(timestamp);
+    const sameYear = d.getFullYear() === new Date().getFullYear();
     return d.toLocaleString(undefined, {
       month: 'short',
       day: 'numeric',
-      hour: '2-digit',
+      ...(sameYear ? {} : { year: 'numeric' }),
+      hour: 'numeric',
       minute: '2-digit',
-      second: '2-digit',
     });
   } catch {
     return new Date(timestamp).toLocaleString();
   }
+}
+
+export function formatTimeOnly(timestamp: number | null): string {
+  if (!timestamp) return '';
+  try {
+    return new Date(timestamp).toLocaleTimeString(undefined, {
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+export function formatExpiryCutoff(expiresAt: number | null | undefined): string {
+  if (!expiresAt) return 'No expiry';
+  if (Date.now() >= expiresAt) return 'Expired';
+  return `Ends ${formatExactTimestamp(expiresAt)}`;
 }

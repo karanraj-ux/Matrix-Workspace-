@@ -17,7 +17,8 @@ import {
   saveJournalEntry,
   type ResumeJournalEntry,
 } from '../services/resumeJournal';
-import { formatBytes, formatEta, formatSpeed } from '../utils/formatters';
+import { formatBytes, formatEta, formatExpiryCutoff, formatSpeed } from '../utils/formatters';
+import { chooseInitialChunkBytes } from '../utils/uploadBrain';
 
 interface PublicDropMeta {
   id: string;
@@ -26,6 +27,13 @@ interface PublicDropMeta {
   allowText: boolean;
   createdAt: number;
   isOfflineCapable: boolean;
+  expiresAt?: number | null;
+  requiresPasscode?: boolean;
+  maxFiles?: number | null;
+  maxTotalBytes?: number | null;
+  blockDuplicates?: boolean;
+  requireSenderName?: boolean;
+  usage?: { count: number; totalBytes: number } | null;
   challenge: {
     nonce: string;
     difficulty: number;
@@ -62,6 +70,10 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
     chunkBytes: 8 * 1024 * 1024,
     etaSeconds: null,
   });
+
+  // Optional link protection & naming fields
+  const [passcode, setPasscode] = useState('');
+  const [senderName, setSenderName] = useState('');
 
   // Note state
   const [noteTitle, setNoteTitle] = useState('');
@@ -145,8 +157,28 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
       return;
     }
 
+    if (meta.requiresPasscode && !passcode.trim()) {
+      setUpload(prev => ({
+        ...prev,
+        status: 'error',
+        fileName: file.name,
+        message: 'Enter the link passcode above before uploading.',
+      }));
+      return;
+    }
+    if (meta.requireSenderName && !senderName.trim()) {
+      setUpload(prev => ({
+        ...prev,
+        status: 'error',
+        fileName: file.name,
+        message: 'Enter your name above so files are labeled properly.',
+      }));
+      return;
+    }
+
     activeFileRef.current = file;
     const worker = ensureWorker();
+    const initialChunkBytes = chooseInitialChunkBytes(file.size);
 
     setUpload({
       status: 'verifying',
@@ -154,18 +186,40 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
       fileSize: file.size,
       uploadedBytes: 0,
       speedBps: 0,
-      chunkBytes: 8 * 1024 * 1024,
+      chunkBytes: initialChunkBytes,
       etaSeconds: null,
     });
 
-    // Always grab a fresh challenge for each new transfer
+    // Zero-wait startup: refresh link metadata AND fingerprint the file in parallel
     let activeMeta = meta;
+    let preHeaderHex = '';
+    let preFingerprint = '';
     try {
-      const refreshed = await fetchMeta();
+      const fpPromise = new Promise<{ headerHex: string; fingerprint: string }>((resolve, reject) => {
+        const onFpMsg = (ev: MessageEvent<any>) => {
+          const m = ev.data;
+          if (!m) return;
+          if (m.type === 'stage') {
+            setUpload(prev => ({ ...prev, status: m.stage }));
+          } else if (m.type === 'fingerprinted') {
+            worker.removeEventListener('message', onFpMsg);
+            resolve({ headerHex: m.headerHex, fingerprint: m.fingerprint });
+          } else if (m.type === 'error') {
+            worker.removeEventListener('message', onFpMsg);
+            reject(new Error(m.error || 'Could not inspect file.'));
+          }
+        };
+        worker.addEventListener('message', onFpMsg);
+        worker.postMessage({ type: 'fingerprint', file });
+      });
+
+      const [refreshed, fp] = await Promise.all([fetchMeta(), fpPromise]);
       if (refreshed) {
         activeMeta = refreshed;
         setMeta(refreshed);
       }
+      preHeaderHex = fp.headerHex;
+      preFingerprint = fp.fingerprint;
     } catch (err) {
       setUpload(prev => ({
         ...prev,
@@ -183,8 +237,10 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
         return;
       }
 
-      if (msg.type === 'prepared') {
-        const { headerHex, fingerprint, powSolution } = msg;
+      if (msg.type === 'pow_solved' || msg.type === 'prepared') {
+        const headerHex = msg.headerHex || preHeaderHex;
+        const fingerprint = msg.fingerprint || preFingerprint;
+        const powSolution = msg.powSolution;
         const jKey = await makeJournalKey(tokenHash || (await hashTokenShort(token)), fingerprint);
 
         // Check crash-safe IndexedDB journal for an existing resumable Drive session
@@ -206,6 +262,7 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
             file,
             sessionUri: existingJournal.sessionUri,
             startOffset: existingJournal.uploadedBytes,
+            initialChunkBytes,
           });
           return;
         }
@@ -224,6 +281,8 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
               headerHex,
               fastFingerprint: fingerprint,
               pow: { ...activeMeta.challenge, solution: powSolution },
+              passcode: meta.requiresPasscode ? passcode : undefined,
+              senderName: meta.requireSenderName ? senderName.trim() : undefined,
             }),
           });
           const data = await res.json();
@@ -271,6 +330,7 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
             file,
             sessionUri: data.sessionUri,
             startOffset: 0,
+            initialChunkBytes,
           });
         } catch (err) {
           setUpload(prev => ({
@@ -359,8 +419,7 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
     };
 
     worker.postMessage({
-      type: 'prepare',
-      file,
+      type: 'pow',
       challenge: activeMeta.challenge,
     });
   };
@@ -378,6 +437,7 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
         file: activeFileRef.current,
         sessionUri: activeSessionRef.current.uri,
         startOffset: upload.uploadedBytes,
+        initialChunkBytes: chooseInitialChunkBytes(activeFileRef.current.size),
       });
     } else if (activeFileRef.current) {
       startFileUpload(activeFileRef.current);
@@ -424,6 +484,8 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
           title: noteTitle.trim(),
           content: noteContent,
           pow: { ...activeMeta.challenge, solution: powSolution },
+          passcode: meta.requiresPasscode ? passcode : undefined,
+          senderName: meta.requireSenderName ? senderName.trim() : undefined,
         }),
       });
       const data = await res.json();
@@ -481,9 +543,50 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
                 {meta.label}
               </h1>
               <p className="text-sm text-slate-600 tabular-nums">
-                No sign-in required · Max {formatBytes(meta.maxBytes)} · You cannot view other files
+                No sign-in required · Max {formatBytes(meta.maxBytes)} per file
+                {meta.expiresAt ? ` · ${formatExpiryCutoff(meta.expiresAt)}` : ''}
+                {meta.maxFiles
+                  ? ` · ${Math.max(0, meta.maxFiles - (meta.usage?.count || 0))} of ${meta.maxFiles} left`
+                  : ''}
+                {' · You cannot view other files'}
               </p>
             </div>
+
+            {(meta.requiresPasscode || meta.requireSenderName) && (
+              <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                {meta.requiresPasscode && (
+                  <div className="space-y-1.5">
+                    <label htmlFor="drop-passcode" className="text-xs font-medium text-slate-700 block">
+                      Link passcode
+                    </label>
+                    <input
+                      id="drop-passcode"
+                      type="password"
+                      value={passcode}
+                      onChange={e => setPasscode(e.target.value)}
+                      placeholder="Enter passcode from owner"
+                      className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[40px]"
+                    />
+                  </div>
+                )}
+                {meta.requireSenderName && (
+                  <div className="space-y-1.5">
+                    <label htmlFor="drop-sender-name" className="text-xs font-medium text-slate-700 block">
+                      Your name
+                    </label>
+                    <input
+                      id="drop-sender-name"
+                      type="text"
+                      value={senderName}
+                      onChange={e => setSenderName(e.target.value)}
+                      maxLength={40}
+                      placeholder="Added before filename"
+                      className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[40px]"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
 
             {pendingResumes.length > 0 && upload.status === 'idle' && (
               <div className="p-4 bg-blue-50 border border-blue-200 rounded-xl text-sm text-blue-900 flex items-start justify-between gap-3">

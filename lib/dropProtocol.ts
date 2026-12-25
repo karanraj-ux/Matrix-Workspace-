@@ -34,6 +34,18 @@ export interface SealedCapabilityPayload {
   cred: string;
   /** Optional owner hint for logging/verification only */
   ownerEmail?: string;
+  /** Optional exact expiry timestamp in ms (e.g., tonight 12:00 AM) */
+  expiresAt?: number | null;
+  /** Optional scrypt salt:hash passcode protecting the drop link */
+  passcodeHash?: string;
+  /** Optional max number of uploaded files/notes allowed on this link */
+  maxFiles?: number | null;
+  /** Optional max cumulative bytes allowed across uploads on this link */
+  maxTotalBytes?: number | null;
+  /** Block duplicate files by fingerprint (defaults to true) */
+  blockDuplicates?: boolean;
+  /** Ask senders for their name and prepend it to uploaded filenames */
+  requireSenderName?: boolean;
 }
 
 export function isPersistentKeyConfigured(): boolean {
@@ -41,7 +53,25 @@ export function isPersistentKeyConfigured(): boolean {
 }
 
 export function isOfflineOAuthConfigured(): boolean {
-  return Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
+  const cid = process.env.GOOGLE_CLIENT_ID?.trim() || '';
+  const secret = process.env.GOOGLE_CLIENT_SECRET?.trim() || '';
+  return Boolean(cid && secret);
+}
+
+export function getServerConfigStatus(): {
+  offlineEnabled: boolean;
+  hasMasterKey: boolean;
+  hasClientId: boolean;
+  hasClientSecret: boolean;
+} {
+  const hasClientId = Boolean(process.env.GOOGLE_CLIENT_ID?.trim());
+  const hasClientSecret = Boolean(process.env.GOOGLE_CLIENT_SECRET?.trim());
+  return {
+    offlineEnabled: hasClientId && hasClientSecret,
+    hasMasterKey: isPersistentKeyConfigured(),
+    hasClientId,
+    hasClientSecret,
+  };
 }
 
 export function sealCapability(payload: SealedCapabilityPayload): string {
@@ -101,6 +131,42 @@ export function sanitizeFilename(raw: unknown, fallback = 'upload.bin'): string 
   const clean = base.replace(/[\x00-\x1f\x7f<>:"|?*]/g, '_').trim().slice(0, 180);
   if (!clean || clean === '.' || clean === '..') return fallback;
   return clean;
+}
+
+export function sanitizeSenderPrefix(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\x00-\x1f\x7f<>:"/\\|?*]/g, '')
+    .replace(/\s+/g, '_')
+    .replace(/[^a-zA-Z0-9._-]/g, '')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40);
+}
+
+export function isCapabilityExpired(cap: SealedCapabilityPayload): boolean {
+  return typeof cap.expiresAt === 'number' && cap.expiresAt > 0 && Date.now() >= cap.expiresAt;
+}
+
+export function hashPasscode(passcode: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(passcode, salt, 32).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPasscode(passcode: unknown, storedHash: string | undefined): boolean {
+  if (!storedHash) return true;
+  if (typeof passcode !== 'string' || !passcode) return false;
+  try {
+    const parts = storedHash.split(':');
+    if (parts.length !== 2) return false;
+    const [salt, expectedHex] = parts;
+    const derived = crypto.scryptSync(passcode, salt, 32);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
 }
 
 export function isAllowedCallerOrigin(origin: string | undefined, hostHeader: string | undefined): string | null {
@@ -235,8 +301,8 @@ export async function resolveOwnerAccessToken(cap: SealedCapabilityPayload): Pro
   if (cap.credType === 'access') {
     return cap.cred;
   }
-  const clientId = process.env.GOOGLE_CLIENT_ID;
-  const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+  const clientId = process.env.GOOGLE_CLIENT_ID?.trim() || '';
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || '';
   if (!clientId || !clientSecret) {
     throw new Error('Server offline OAuth credentials are not configured');
   }
@@ -251,7 +317,18 @@ export async function resolveOwnerAccessToken(cap: SealedCapabilityPayload): Pro
     }).toString(),
   });
   if (!res.ok) {
-    throw new Error('Owner Google authorization has expired or been revoked');
+    let reason = '';
+    try {
+      const errJson = (await res.json()) as { error?: string };
+      reason = errJson?.error || '';
+    } catch {
+      // ignore non-JSON error
+    }
+    throw new Error(
+      reason
+        ? `Owner Google authorization expired or revoked (${reason})`
+        : 'Owner Google authorization has expired or been revoked'
+    );
   }
   const data = (await res.json()) as { access_token?: string };
   if (!data.access_token) {
@@ -312,6 +389,47 @@ export async function findBlindDuplicateByDigest(
   }
 }
 
+export async function countLinkUploads(
+  accessToken: string,
+  folderId: string,
+  linkId: string
+): Promise<{ count: number; totalBytes: number }> {
+  if (!isValidDriveId(folderId) || !isValidDriveId(linkId)) {
+    return { count: 0, totalBytes: 0 };
+  }
+  try {
+    let pageToken = '';
+    let count = 0;
+    let totalBytes = 0;
+    // Cap traversal to 10 pages (1000 items) to stay fast & within quota
+    for (let page = 0; page < 10; page++) {
+      const q = encodeURIComponent(
+        `'${folderId}' in parents and trashed = false and appProperties has { key='ds_link_id' and value='${linkId}' }`
+      );
+      const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+      const res = await fetch(
+        `https://www.googleapis.com/drive/v3/files?q=${q}&fields=nextPageToken,files(id,size)&pageSize=100${tokenParam}`,
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+      if (!res.ok) break;
+      const data = (await res.json()) as {
+        nextPageToken?: string;
+        files?: Array<{ id: string; size?: string }>;
+      };
+      for (const f of data.files || []) {
+        count += 1;
+        const sz = Number(f.size || 0);
+        if (Number.isFinite(sz) && sz > 0) totalBytes += sz;
+      }
+      if (!data.nextPageToken) break;
+      pageToken = data.nextPageToken;
+    }
+    return { count, totalBytes };
+  } catch {
+    return { count: 0, totalBytes: 0 };
+  }
+}
+
 export async function createDriveResumableSession(params: {
   accessToken: string;
   folderId: string;
@@ -319,10 +437,14 @@ export async function createDriveResumableSession(params: {
   mimeType: string;
   fileSize: number;
   origin: string;
+  linkId?: string;
   fastFingerprint?: string;
 }): Promise<string> {
-  const { accessToken, folderId, fileName, mimeType, fileSize, origin, fastFingerprint } = params;
+  const { accessToken, folderId, fileName, mimeType, fileSize, origin, linkId, fastFingerprint } = params;
   const appProperties: Record<string, string> = { ds_source: 'blind_drop' };
+  if (linkId && isValidDriveId(linkId)) {
+    appProperties.ds_link_id = linkId;
+  }
   if (fastFingerprint && /^[a-f0-9]{16,128}$/i.test(fastFingerprint)) {
     appProperties.ds_fp = fastFingerprint.slice(0, 64);
   }
@@ -363,14 +485,19 @@ export async function uploadTextNoteToDrive(params: {
   folderId: string;
   title: string;
   content: string;
+  linkId?: string;
 }): Promise<{ id: string; name: string }> {
   const safeName = sanitizeFilename(`${params.title || 'drop_note'}.txt`, 'drop_note.txt');
   const boundary = 'ds_note_' + crypto.randomBytes(6).toString('hex');
+  const appProperties: Record<string, string> = { ds_source: 'blind_drop_note' };
+  if (params.linkId && isValidDriveId(params.linkId)) {
+    appProperties.ds_link_id = params.linkId;
+  }
   const metadata = JSON.stringify({
     name: safeName,
     parents: [params.folderId],
     mimeType: 'text/plain',
-    appProperties: { ds_source: 'blind_drop_note' },
+    appProperties,
   });
   const body =
     `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n` +

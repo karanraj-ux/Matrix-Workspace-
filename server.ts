@@ -7,6 +7,7 @@ import dropMetaHandler from './api/drop/meta.js';
 import dropSessionHandler from './api/drop/session.js';
 import dropNoteHandler from './api/drop/note.js';
 import authExchangeHandler from './api/auth/exchange.js';
+import authRefreshHandler from './api/auth/refresh.js';
 
 async function startServer() {
   const app = express();
@@ -20,6 +21,7 @@ async function startServer() {
 
   // Stateless Blind Drop Broker routes (shared identically with Vercel /api/*)
   app.all('/api/auth/exchange', (req, res) => authExchangeHandler(req, res));
+  app.post('/api/auth/refresh', (req, res) => authRefreshHandler(req, res));
   app.post('/api/drop/create', (req, res) => dropCreateHandler(req, res));
   app.post('/api/drop/meta', (req, res) => dropMetaHandler(req, res));
   app.post('/api/drop/session', (req, res) => dropSessionHandler(req, res));

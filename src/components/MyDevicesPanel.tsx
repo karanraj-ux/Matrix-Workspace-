@@ -13,8 +13,10 @@ import {
 import type {
   DeviceDropFileItem,
   GoogleAccountSession,
+  OnlineDeviceInfo,
   UploadProgressState,
 } from '../types/app';
+import type { IncomingDirectFile } from '../services/directTransferService';
 import { ensureDropFolder } from '../services/driveDropRegistry';
 import {
   loadJournalEntry,
@@ -23,10 +25,14 @@ import {
   saveJournalEntry,
 } from '../services/resumeJournal';
 import {
+  chooseInitialChunkBytes,
+  PARALLEL_FILE_CONCURRENCY,
+  shouldUseDirectMultipart,
+} from '../utils/uploadBrain';
+import {
   formatBytes,
   formatEta,
   formatExactTimestamp,
-  formatRelativeTime,
   formatSpeed,
 } from '../utils/formatters';
 
@@ -51,10 +57,22 @@ declare global {
   }
 }
 
+const MAX_DIRECT_BYTES = 350 * 1024 * 1024; // Keep direct device-to-device memory usage smooth on mobile
+
 interface MyDevicesPanelProps {
   session: GoogleAccountSession;
   deviceFiles: DeviceDropFileItem[];
   currentDeviceId: string;
+  onlineDevices: OnlineDeviceInfo[];
+  incomingDirect: IncomingDirectFile[];
+  onDismissIncoming: (transferId: string) => void;
+  onTryDirectTransfer: (
+    file: File,
+    targetDeviceId: string,
+    onProgress: (uploadedBytes: number, speedBps: number) => void
+  ) => Promise<{ delivered: boolean; speedBps: number }>;
+  pendingSharedFiles?: File[];
+  onConsumeSharedFiles?: () => void;
   onAddDeviceFile: (meta: {
     driveFileId: string;
     name: string;
@@ -65,6 +83,20 @@ interface MyDevicesPanelProps {
   }) => void;
   onDeleteDeviceFile: (id: string) => void;
   onSyncNow: () => void;
+}
+
+interface UploadTask {
+  id: string;
+  file: File;
+  mode: 'direct' | 'multipart' | 'resumable';
+  targetLabel?: string;
+  autoDelete: boolean;
+  state: UploadProgressState;
+  folderId?: string;
+  sessionUri?: string;
+  journalKey?: string;
+  worker?: Worker | null;
+  abortController?: AbortController | null;
 }
 
 function makeSimpleFingerprint(file: File): string {
@@ -109,10 +141,67 @@ async function createOwnerResumableSession(
   return location;
 }
 
+async function uploadDirectMultipart(
+  accessToken: string,
+  folderId: string,
+  file: File,
+  signal: AbortSignal
+): Promise<{ id: string; speedBps: number }> {
+  const start = performance.now();
+  const mimeType = file.type || 'application/octet-stream';
+  const boundary = 'ds_mp_' + Math.random().toString(36).slice(2, 12);
+  const metadata = JSON.stringify({
+    name: file.name,
+    parents: [folderId],
+    mimeType,
+  });
+  const body = new Blob(
+    [
+      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n`,
+      `--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`,
+      file,
+      `\r\n--${boundary}--`,
+    ],
+    { type: `multipart/related; boundary=${boundary}` }
+  );
+
+  const res = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,size',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body,
+      signal,
+    }
+  );
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(
+      res.status === 401
+        ? 'Your Google session expired. Sign in again to upload.'
+        : `Upload failed (${res.status}): ${errText.slice(0, 120)}`
+    );
+  }
+  const data = (await res.json()) as { id?: string };
+  if (!data.id) throw new Error('Google Drive did not return a file ID.');
+  const elapsedSec = Math.max(0.05, (performance.now() - start) / 1000);
+  return { id: data.id, speedBps: file.size / elapsedSec };
+}
+
 export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
   session,
   deviceFiles,
   currentDeviceId,
+  onlineDevices,
+  incomingDirect,
+  onDismissIncoming,
+  onTryDirectTransfer,
+  pendingSharedFiles,
+  onConsumeSharedFiles,
   onAddDeviceFile,
   onDeleteDeviceFile,
   onSyncNow,
@@ -125,44 +214,84 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [upload, setUpload] = useState<UploadProgressState>({
-    status: 'idle',
-    fileName: '',
-    fileSize: 0,
-    uploadedBytes: 0,
-    speedBps: 0,
-    chunkBytes: 0,
-    etaSeconds: null,
-  });
+  const [tasks, setTasks] = useState<UploadTask[]>([]);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const workerRef = useRef<Worker | null>(null);
-  const activeFileRef = useRef<File | null>(null);
-  const activeSessionUriRef = useRef<string | null>(null);
-  const activeJournalKeyRef = useRef<string | null>(null);
-  const activeFolderIdRef = useRef<string | null>(null);
-  const activeAutoDeleteRef = useRef<boolean>(false);
+  const tasksRef = useRef<UploadTask[]>([]);
+  const cachedFolderIdRef = useRef<string | null>(null);
+  const isMountedRef = useRef(true);
+  const onlineDevicesRef = useRef<OnlineDeviceInfo[]>(onlineDevices);
+  onlineDevicesRef.current = onlineDevices;
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
-      workerRef.current?.terminate();
-      workerRef.current = null;
+      isMountedRef.current = false;
+      for (const t of tasksRef.current) {
+        t.worker?.terminate();
+        t.abortController?.abort();
+      }
     };
   }, []);
 
-  const stopWorker = () => {
-    if (workerRef.current) {
-      workerRef.current.terminate();
-      workerRef.current = null;
+  const syncTasks = (updater: (prev: UploadTask[]) => UploadTask[]) => {
+    tasksRef.current = updater(tasksRef.current);
+    if (isMountedRef.current) {
+      setTasks([...tasksRef.current]);
     }
   };
 
-  const launchWorkerUpload = (file: File, sessionUri: string, startOffset: number) => {
-    stopWorker();
+  const patchTask = (id: string, patch: (task: UploadTask) => UploadTask) => {
+    syncTasks(prev => prev.map(t => (t.id === id ? patch(t) : t)));
+  };
+
+  const getInboxFolderId = async (): Promise<string> => {
+    if (cachedFolderIdRef.current) return cachedFolderIdRef.current;
+    const folder = await ensureDropFolder(session.accessToken, INBOX_FOLDER_NAME);
+    cachedFolderIdRef.current = folder.id;
+    return folder.id;
+  };
+
+  const pumpQueue = () => {
+    const activeCount = tasksRef.current.filter(
+      t => t.state.status === 'requesting_session' || t.state.status === 'uploading'
+    ).length;
+    const available = PARALLEL_FILE_CONCURRENCY - activeCount;
+    if (available <= 0) return;
+
+    const queued = tasksRef.current.filter(t => t.state.status === 'verifying').slice(0, available);
+    for (const task of queued) {
+      void runTask(task);
+    }
+  };
+
+  const launchWorkerForTask = (
+    taskId: string,
+    file: File,
+    sessionUri: string,
+    startOffset: number,
+    journalKey: string,
+    folderId: string,
+    autoDelete: boolean
+  ) => {
+    const initialChunkBytes = chooseInitialChunkBytes(file.size);
     const worker = new Worker(new URL('../workers/uploadWorker.ts', import.meta.url), {
       type: 'module',
     });
-    workerRef.current = worker;
+
+    patchTask(taskId, t => ({
+      ...t,
+      worker,
+      sessionUri,
+      journalKey,
+      folderId,
+      state: {
+        ...t.state,
+        status: 'uploading',
+        chunkBytes: initialChunkBytes,
+        message: undefined,
+      },
+    }));
 
     worker.onmessage = async (event: MessageEvent) => {
       const msg = event.data;
@@ -170,161 +299,18 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
 
       if (msg.type === 'progress') {
         const uploadedBytes = Number(msg.uploadedBytes || 0);
-        setUpload(prev => ({
-          ...prev,
-          status: 'uploading',
-          uploadedBytes,
-          speedBps: Number(msg.speedBps || 0),
-          chunkBytes: Number(msg.chunkBytes || prev.chunkBytes),
-          etaSeconds: typeof msg.etaSeconds === 'number' ? msg.etaSeconds : null,
-        }));
-        if (activeJournalKeyRef.current && activeSessionUriRef.current) {
-          void saveJournalEntry({
-            key: activeJournalKeyRef.current,
-            tokenHash: 'mydevices',
-            fingerprint: makeSimpleFingerprint(file),
-            fileName: file.name,
-            fileSize: file.size,
-            mimeType: file.type || 'application/octet-stream',
-            sessionUri: activeSessionUriRef.current,
+        patchTask(taskId, t => ({
+          ...t,
+          state: {
+            ...t.state,
+            status: 'uploading',
             uploadedBytes,
-            updatedAt: Date.now(),
-          });
-        }
-        return;
-      }
-
-      if (msg.type === 'paused') {
-        setUpload(prev => ({
-          ...prev,
-          status: 'paused',
-          uploadedBytes: Number(msg.uploadedBytes ?? prev.uploadedBytes),
-          speedBps: 0,
-          etaSeconds: null,
+            speedBps: Number(msg.speedBps || 0),
+            chunkBytes: Number(msg.chunkBytes || t.state.chunkBytes),
+            etaSeconds: typeof msg.etaSeconds === 'number' ? msg.etaSeconds : null,
+          },
         }));
-        return;
-      }
-
-      if (msg.type === 'session_expired') {
-        if (activeJournalKeyRef.current) {
-          await removeJournalEntry(activeJournalKeyRef.current);
-        }
-        // Automatically open a fresh session and restart cleanly
-        try {
-          const folderId =
-            activeFolderIdRef.current ||
-            (await ensureDropFolder(session.accessToken, INBOX_FOLDER_NAME)).id;
-          activeFolderIdRef.current = folderId;
-          const freshUri = await createOwnerResumableSession(session.accessToken, folderId, file);
-          activeSessionUriRef.current = freshUri;
-          setUpload(prev => ({ ...prev, status: 'uploading', uploadedBytes: 0 }));
-          launchWorkerUpload(file, freshUri, 0);
-        } catch (err) {
-          setUpload(prev => ({
-            ...prev,
-            status: 'error',
-            message: err instanceof Error ? err.message : 'Session expired',
-          }));
-        }
-        return;
-      }
-
-      if (msg.type === 'completed') {
-        const driveFileId = typeof msg.fileId === 'string' ? msg.fileId : '';
-        if (activeJournalKeyRef.current) {
-          await removeJournalEntry(activeJournalKeyRef.current);
-        }
-        stopWorker();
-
-        setUpload(prev => ({
-          ...prev,
-          status: 'completed',
-          uploadedBytes: file.size,
-          speedBps: Number(msg.speedBps || prev.speedBps),
-          etaSeconds: 0,
-          fileId: driveFileId || undefined,
-          message: 'Sent to DriveShield Inbox — syncing to your other devices now.',
-        }));
-
-        if (driveFileId && activeFolderIdRef.current) {
-          onAddDeviceFile({
-            driveFileId,
-            name: file.name,
-            size: file.size,
-            mimeType: file.type || 'application/octet-stream',
-            folderId: activeFolderIdRef.current,
-            autoDeleteAfterDownload: activeAutoDeleteRef.current,
-          });
-        }
-        return;
-      }
-
-      if (msg.type === 'error') {
-        stopWorker();
-        setUpload(prev => ({
-          ...prev,
-          status: 'error',
-          uploadedBytes: Number(msg.uploadedBytes ?? prev.uploadedBytes),
-          message: msg.error || 'Upload interrupted',
-        }));
-      }
-    };
-
-    worker.onerror = () => {
-      stopWorker();
-      setUpload(prev => ({
-        ...prev,
-        status: 'error',
-        message: 'Background upload worker stopped unexpectedly.',
-      }));
-    };
-
-    worker.postMessage({
-      type: 'upload',
-      file,
-      sessionUri,
-      startOffset,
-    });
-  };
-
-  const handleStartUpload = async (file: File) => {
-    setError(null);
-    setNotice(null);
-
-    if (file.size === 0) {
-      setError('Empty (0 byte) files are not supported.');
-      return;
-    }
-
-    activeFileRef.current = file;
-    activeAutoDeleteRef.current = autoDeleteAfterDownload;
-
-    setUpload({
-      status: 'requesting_session',
-      fileName: file.name,
-      fileSize: file.size,
-      uploadedBytes: 0,
-      speedBps: 0,
-      chunkBytes: 8 * 1024 * 1024,
-      etaSeconds: null,
-      message: 'Preparing DriveShield Inbox folder...',
-    });
-
-    try {
-      const folder = await ensureDropFolder(session.accessToken, INBOX_FOLDER_NAME);
-      activeFolderIdRef.current = folder.id;
-
-      const journalKey = await makeJournalKey('mydevices', makeSimpleFingerprint(file));
-      activeJournalKeyRef.current = journalKey;
-
-      const existing = await loadJournalEntry(journalKey);
-      let sessionUri = existing?.sessionUri || '';
-      let startOffset = existing?.uploadedBytes || 0;
-
-      if (!sessionUri) {
-        sessionUri = await createOwnerResumableSession(session.accessToken, folder.id, file);
-        startOffset = 0;
-        await saveJournalEntry({
+        void saveJournalEntry({
           key: journalKey,
           tokenHash: 'mydevices',
           fingerprint: makeSimpleFingerprint(file),
@@ -332,66 +318,368 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
           fileSize: file.size,
           mimeType: file.type || 'application/octet-stream',
           sessionUri,
+          uploadedBytes,
+          updatedAt: Date.now(),
+        });
+        return;
+      }
+
+      if (msg.type === 'paused') {
+        worker.terminate();
+        patchTask(taskId, t => ({
+          ...t,
+          worker: null,
+          state: {
+            ...t.state,
+            status: 'paused',
+            uploadedBytes: Number(msg.uploadedBytes ?? t.state.uploadedBytes),
+            speedBps: 0,
+            etaSeconds: null,
+          },
+        }));
+        pumpQueue();
+        return;
+      }
+
+      if (msg.type === 'session_expired') {
+        worker.terminate();
+        await removeJournalEntry(journalKey);
+        try {
+          const freshUri = await createOwnerResumableSession(session.accessToken, folderId, file);
+          launchWorkerForTask(taskId, file, freshUri, 0, journalKey, folderId, autoDelete);
+        } catch (err) {
+          patchTask(taskId, t => ({
+            ...t,
+            worker: null,
+            state: {
+              ...t.state,
+              status: 'error',
+              message: err instanceof Error ? err.message : 'Session expired',
+            },
+          }));
+          pumpQueue();
+        }
+        return;
+      }
+
+      if (msg.type === 'completed') {
+        worker.terminate();
+        await removeJournalEntry(journalKey);
+        const driveFileId = typeof msg.fileId === 'string' ? msg.fileId : '';
+        patchTask(taskId, t => ({
+          ...t,
+          worker: null,
+          state: {
+            ...t.state,
+            status: 'completed',
+            uploadedBytes: file.size,
+            speedBps: Number(msg.speedBps || t.state.speedBps),
+            etaSeconds: 0,
+            fileId: driveFileId || undefined,
+            message: 'Synced to DriveShield Inbox',
+          },
+        }));
+        if (driveFileId) {
+          onAddDeviceFile({
+            driveFileId,
+            name: file.name,
+            size: file.size,
+            mimeType: file.type || 'application/octet-stream',
+            folderId,
+            autoDeleteAfterDownload: autoDelete,
+          });
+        }
+        pumpQueue();
+        return;
+      }
+
+      if (msg.type === 'error') {
+        worker.terminate();
+        patchTask(taskId, t => ({
+          ...t,
+          worker: null,
+          state: {
+            ...t.state,
+            status: 'error',
+            uploadedBytes: Number(msg.uploadedBytes ?? t.state.uploadedBytes),
+            message: msg.error || 'Upload interrupted',
+          },
+        }));
+        pumpQueue();
+      }
+    };
+
+    worker.onerror = () => {
+      worker.terminate();
+      patchTask(taskId, t => ({
+        ...t,
+        worker: null,
+        state: {
+          ...t.state,
+          status: 'error',
+          message: 'Background upload worker stopped unexpectedly.',
+        },
+      }));
+      pumpQueue();
+    };
+
+    worker.postMessage({
+      type: 'upload',
+      file,
+      sessionUri,
+      startOffset,
+      initialChunkBytes,
+    });
+  };
+
+  const runTask = async (task: UploadTask) => {
+    // Try seamless fast device-to-device transfer first when another signed-in device is online
+    if (task.mode === 'direct') {
+      const target = onlineDevicesRef.current[0];
+      if (target && task.file.size <= MAX_DIRECT_BYTES) {
+        patchTask(task.id, t => ({
+          ...t,
+          targetLabel: target.deviceLabel,
+          state: {
+            ...t.state,
+            status: 'requesting_session',
+            message: `Sending directly to ${target.deviceLabel}...`,
+          },
+        }));
+
+        const directResult = await onTryDirectTransfer(
+          task.file,
+          target.deviceId,
+          (uploadedBytes, speedBps) => {
+            patchTask(task.id, t => ({
+              ...t,
+              state: {
+                ...t.state,
+                status: 'uploading',
+                uploadedBytes,
+                speedBps,
+                etaSeconds:
+                  speedBps > 0 ? Math.max(0, (t.file.size - uploadedBytes) / speedBps) : null,
+                message: `Sending directly to ${target.deviceLabel}`,
+              },
+            }));
+          }
+        );
+
+        if (directResult.delivered) {
+          patchTask(task.id, t => ({
+            ...t,
+            state: {
+              ...t.state,
+              status: 'completed',
+              uploadedBytes: t.file.size,
+              speedBps: directResult.speedBps,
+              etaSeconds: 0,
+              message: `Delivered directly to ${target.deviceLabel}`,
+            },
+          }));
+          pumpQueue();
+          return;
+        }
+      }
+
+      // Silently send to DriveShield Inbox so the user just experiences effortless transfer
+      const nextMode: 'multipart' | 'resumable' = shouldUseDirectMultipart(task.file.size)
+        ? 'multipart'
+        : 'resumable';
+      task = {
+        ...task,
+        mode: nextMode,
+        targetLabel: undefined,
+      };
+      patchTask(task.id, t => ({
+        ...t,
+        mode: nextMode,
+        targetLabel: undefined,
+        state: {
+          ...t.state,
+          uploadedBytes: 0,
+          speedBps: 0,
+          etaSeconds: null,
+          chunkBytes: nextMode === 'multipart' ? t.file.size : chooseInitialChunkBytes(t.file.size),
+          status: 'requesting_session',
+          message: 'Sending to DriveShield Inbox...',
+        },
+      }));
+    } else {
+      patchTask(task.id, t => ({
+        ...t,
+        state: { ...t.state, status: 'requesting_session', message: 'Sending to DriveShield Inbox...' },
+      }));
+    }
+
+    try {
+      const folderId = await getInboxFolderId();
+
+      // Fast path for files under 10 MB: single multipart upload (skips resumable round-trips)
+      if (task.mode === 'multipart') {
+        const ac = new AbortController();
+        patchTask(task.id, t => ({
+          ...t,
+          folderId,
+          abortController: ac,
+          state: { ...t.state, status: 'uploading', message: 'Fast direct upload' },
+        }));
+        const result = await uploadDirectMultipart(session.accessToken, folderId, task.file, ac.signal);
+        patchTask(task.id, t => ({
+          ...t,
+          abortController: null,
+          state: {
+            ...t.state,
+            status: 'completed',
+            uploadedBytes: task.file.size,
+            speedBps: result.speedBps,
+            etaSeconds: 0,
+            fileId: result.id,
+            message: 'Fast upload complete',
+          },
+        }));
+        onAddDeviceFile({
+          driveFileId: result.id,
+          name: task.file.name,
+          size: task.file.size,
+          mimeType: task.file.type || 'application/octet-stream',
+          folderId,
+          autoDeleteAfterDownload: task.autoDelete,
+        });
+        pumpQueue();
+        return;
+      }
+
+      // Resumable path for >= 10 MB files with network-aware chunk sizing & crash recovery
+      const journalKey = await makeJournalKey('mydevices', makeSimpleFingerprint(task.file));
+      const existing = await loadJournalEntry(journalKey);
+      let sessionUri = existing?.sessionUri || '';
+      let startOffset = existing?.uploadedBytes || 0;
+
+      if (!sessionUri) {
+        sessionUri = await createOwnerResumableSession(session.accessToken, folderId, task.file);
+        startOffset = 0;
+        await saveJournalEntry({
+          key: journalKey,
+          tokenHash: 'mydevices',
+          fingerprint: makeSimpleFingerprint(task.file),
+          fileName: task.file.name,
+          fileSize: task.file.size,
+          mimeType: task.file.type || 'application/octet-stream',
+          sessionUri,
           uploadedBytes: 0,
           updatedAt: Date.now(),
         });
-      } else {
-        setNotice(`Resuming interrupted upload of ${file.name}...`);
       }
 
-      activeSessionUriRef.current = sessionUri;
-      setUpload(prev => ({
-        ...prev,
-        status: 'uploading',
-        uploadedBytes: startOffset,
-        message: undefined,
-      }));
-      launchWorkerUpload(file, sessionUri, startOffset);
+      launchWorkerForTask(
+        task.id,
+        task.file,
+        sessionUri,
+        startOffset,
+        journalKey,
+        folderId,
+        task.autoDelete
+      );
     } catch (err) {
-      setUpload(prev => ({
-        ...prev,
-        status: 'error',
-        message: err instanceof Error ? err.message : 'Could not start upload',
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        syncTasks(prev => prev.filter(t => t.id !== task.id));
+        pumpQueue();
+        return;
+      }
+      patchTask(task.id, t => ({
+        ...t,
+        abortController: null,
+        state: {
+          ...t.state,
+          status: 'error',
+          message: err instanceof Error ? err.message : 'Could not start upload',
+        },
       }));
+      pumpQueue();
     }
   };
 
-  const handlePauseToggle = () => {
-    if (upload.status === 'uploading' && workerRef.current) {
-      workerRef.current.postMessage({ type: 'pause' });
+  const handleEnqueueFiles = (fileList: FileList | File[]) => {
+    setError(null);
+    setNotice(null);
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+
+    const valid = files.filter(f => f.size > 0);
+    if (valid.length < files.length) {
+      setError('Skipped empty (0 byte) file(s).');
+    }
+    if (valid.length === 0) return;
+
+    const peerOnline = onlineDevicesRef.current.length > 0;
+    const newTasks: UploadTask[] = valid.map(file => {
+      const tryDirect = peerOnline && file.size <= MAX_DIRECT_BYTES;
+      const multipart = shouldUseDirectMultipart(file.size);
+      const mode: UploadTask['mode'] = tryDirect ? 'direct' : multipart ? 'multipart' : 'resumable';
+      return {
+        id: 'u_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7),
+        file,
+        mode,
+        targetLabel: tryDirect ? onlineDevicesRef.current[0].deviceLabel : undefined,
+        autoDelete: autoDeleteAfterDownload,
+        state: {
+          status: 'verifying', // queued state until pumpQueue starts it
+          fileName: file.name,
+          fileSize: file.size,
+          uploadedBytes: 0,
+          speedBps: 0,
+          chunkBytes: multipart ? file.size : chooseInitialChunkBytes(file.size),
+          etaSeconds: null,
+          message: 'Queued',
+        },
+      };
+    });
+
+    syncTasks(prev => [...newTasks, ...prev]);
+    pumpQueue();
+  };
+
+  // Auto-enqueue files passed from OS Share Target
+  useEffect(() => {
+    if (pendingSharedFiles && pendingSharedFiles.length > 0) {
+      handleEnqueueFiles(pendingSharedFiles);
+      onConsumeSharedFiles?.();
+    }
+  }, [pendingSharedFiles]);
+
+  const handlePauseOrResume = (task: UploadTask) => {
+    if (task.state.status === 'uploading' && task.worker) {
+      task.worker.postMessage({ type: 'pause' });
       return;
     }
-    if (
-      (upload.status === 'paused' || upload.status === 'error') &&
-      activeFileRef.current &&
-      activeSessionUriRef.current
-    ) {
-      setUpload(prev => ({ ...prev, status: 'uploading', message: undefined }));
-      launchWorkerUpload(
-        activeFileRef.current,
-        activeSessionUriRef.current,
-        upload.uploadedBytes
-      );
+    if (task.state.status === 'paused' || task.state.status === 'error') {
+      if (task.mode === 'resumable' && task.sessionUri && task.journalKey && task.folderId) {
+        launchWorkerForTask(
+          task.id,
+          task.file,
+          task.sessionUri,
+          task.state.uploadedBytes,
+          task.journalKey,
+          task.folderId,
+          task.autoDelete
+        );
+      } else {
+        patchTask(task.id, t => ({ ...t, state: { ...t.state, status: 'verifying', message: 'Queued' } }));
+        pumpQueue();
+      }
     }
   };
 
-  const handleCancelUpload = async () => {
-    stopWorker();
-    if (activeJournalKeyRef.current) {
-      await removeJournalEntry(activeJournalKeyRef.current);
+  const handleCancelOrDismiss = async (task: UploadTask) => {
+    task.worker?.terminate();
+    task.abortController?.abort();
+    if (task.journalKey && task.state.status !== 'completed') {
+      await removeJournalEntry(task.journalKey);
     }
-    activeFileRef.current = null;
-    activeSessionUriRef.current = null;
-    activeJournalKeyRef.current = null;
-    setUpload({
-      status: 'idle',
-      fileName: '',
-      fileSize: 0,
-      uploadedBytes: 0,
-      speedBps: 0,
-      chunkBytes: 0,
-      etaSeconds: null,
-    });
+    syncTasks(prev => prev.filter(t => t.id !== task.id));
+    pumpQueue();
   };
 
   const deleteFromDrive = async (driveFileId: string): Promise<void> => {
@@ -519,11 +807,6 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
     setTimeout(() => setIsRefreshing(false), 600);
   };
 
-  const pct =
-    upload.fileSize > 0
-      ? Math.min(100, Math.round((upload.uploadedBytes / upload.fileSize) * 100))
-      : 0;
-
   return (
     <div className="space-y-6">
       {error && (
@@ -552,7 +835,7 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
         </div>
       )}
 
-      {/* Direct Laptop <-> Phone Upload Surface */}
+      {/* Smart Upload Queue Surface */}
       <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
@@ -560,7 +843,11 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
               Send to your other devices
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Streams directly from your browser into DriveShield Inbox at full speed. Supports 5 GB+ files with crash-safe resume.
+              {onlineDevices.length > 0
+                ? `Fast device transfer ready · ${onlineDevices[0].deviceLabel} online${
+                    onlineDevices.length > 1 ? ` (+${onlineDevices.length - 1} more)` : ''
+                  }`
+                : 'Files automatically move at top speed across your laptop and phone with crash-safe resume.'}
             </p>
           </div>
           <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none whitespace-nowrap shrink-0">
@@ -577,148 +864,279 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
         <input
           ref={fileInputRef}
           type="file"
+          multiple
           className="hidden"
           onChange={e => {
-            const picked = e.target.files?.[0];
+            if (e.target.files?.length) {
+              handleEnqueueFiles(e.target.files);
+            }
             e.target.value = '';
-            if (picked) void handleStartUpload(picked);
           }}
         />
 
-        {upload.status === 'idle' || upload.status === 'completed' ? (
-          <div
-            onDragOver={e => {
+        <div
+          onDragOver={e => {
+            e.preventDefault();
+            setIsDragging(true);
+          }}
+          onDragLeave={() => setIsDragging(false)}
+          onDrop={e => {
+            e.preventDefault();
+            setIsDragging(false);
+            if (e.dataTransfer.files?.length) {
+              handleEnqueueFiles(e.dataTransfer.files);
+            }
+          }}
+          onClick={() => fileInputRef.current?.click()}
+          role="button"
+          tabIndex={0}
+          onKeyDown={e => {
+            if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
-              setIsDragging(true);
-            }}
-            onDragLeave={() => setIsDragging(false)}
-            onDrop={e => {
-              e.preventDefault();
-              setIsDragging(false);
-              const dropped = e.dataTransfer.files?.[0];
-              if (dropped) void handleStartUpload(dropped);
-            }}
-            onClick={() => fileInputRef.current?.click()}
-            role="button"
-            tabIndex={0}
-            onKeyDown={e => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                fileInputRef.current?.click();
-              }
-            }}
-            className={`border-2 border-dashed rounded-xl px-6 py-10 text-center cursor-pointer transition-colors space-y-2 ${
-              isDragging
-                ? 'border-blue-600 bg-blue-50/50'
-                : 'border-slate-300 hover:border-slate-400 bg-slate-50/60'
-            }`}
-          >
-            {upload.status === 'completed' ? (
-              <>
-                <CheckCircle2 className="w-7 h-7 text-emerald-700 mx-auto" />
-                <p className="text-sm font-medium text-slate-900">{upload.fileName} sent</p>
-                <p className="text-xs text-slate-500">
-                  {upload.message || 'Ready on your other devices.'} Click or drop another file to send more.
-                </p>
-              </>
-            ) : (
-              <>
-                <Upload className="w-7 h-7 text-slate-500 mx-auto" />
-                <p className="text-sm font-medium text-slate-900">
-                  Drop a file here or click to choose
-                </p>
-                <p className="text-xs text-slate-500">
-                  No Wi-Fi pairing or Bluetooth needed · Appears on your phone in ~1–2 seconds
-                </p>
-              </>
-            )}
-          </div>
-        ) : (
-          <div className="border border-slate-200 rounded-xl p-4 space-y-3 bg-slate-50/50">
-            <div className="flex items-start justify-between gap-3">
-              <div className="min-w-0">
-                <p className="text-sm font-semibold text-slate-900 truncate">{upload.fileName}</p>
-                <p className="text-xs text-slate-600 tabular-nums mt-0.5">
-                  {upload.status === 'requesting_session'
-                    ? upload.message || 'Starting upload...'
-                    : `${formatBytes(upload.uploadedBytes)} / ${formatBytes(upload.fileSize)} (${pct}%)`}
-                  {upload.status === 'uploading' && upload.speedBps > 0 && (
-                    <>
-                      <span aria-hidden="true"> · </span>
-                      <span>{formatSpeed(upload.speedBps)}</span>
-                      <span aria-hidden="true"> · </span>
-                      <span>{formatEta(upload.etaSeconds)}</span>
-                    </>
-                  )}
-                  {upload.status === 'paused' && (
-                    <>
-                      <span aria-hidden="true"> · </span>
-                      <span>Paused</span>
-                    </>
-                  )}
-                  {upload.status === 'error' && upload.message && (
-                    <>
-                      <span aria-hidden="true"> · </span>
-                      <span className="text-red-700">{upload.message}</span>
-                    </>
-                  )}
-                </p>
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                {(upload.status === 'uploading' ||
-                  upload.status === 'paused' ||
-                  upload.status === 'error') && (
-                  <button
-                    type="button"
-                    onClick={handlePauseToggle}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap min-h-[34px]"
-                  >
-                    {upload.status === 'uploading' ? (
-                      <>
-                        <Pause className="w-3.5 h-3.5" />
-                        <span>Pause</span>
-                      </>
-                    ) : (
-                      <>
-                        <Play className="w-3.5 h-3.5" />
-                        <span>Resume</span>
-                      </>
-                    )}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={handleCancelUpload}
-                  className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors"
-                  title="Cancel upload"
-                  aria-label="Cancel upload"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
+              fileInputRef.current?.click();
+            }
+          }}
+          className={`border-2 border-dashed rounded-xl px-6 py-9 text-center cursor-pointer transition-colors space-y-2 ${
+            isDragging
+              ? 'border-blue-600 bg-blue-50/50'
+              : 'border-slate-300 hover:border-slate-400 bg-slate-50/60'
+          }`}
+        >
+          <Upload className="w-7 h-7 text-slate-500 mx-auto" />
+          <p className="text-sm font-medium text-slate-900">
+            Drop one or more files here, or click to choose
+          </p>
+          <p className="text-xs text-slate-500">
+            Direct browser to Google Drive · Supports 5 GB+ with crash-safe resume
+          </p>
+        </div>
 
-            <div className="h-2 bg-slate-200 rounded-full overflow-hidden">
-              <div
-                className={`h-full transition-all duration-200 ${
-                  upload.status === 'error'
-                    ? 'bg-red-600'
-                    : upload.status === 'paused'
-                    ? 'bg-amber-500'
-                    : 'bg-blue-700'
-                }`}
-                style={{ width: `${Math.max(upload.status === 'requesting_session' ? 8 : 0, pct)}%` }}
-              />
-            </div>
+        {tasks.length > 0 && (
+          <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+            {tasks.map(task => {
+              const { state } = task;
+              const pct =
+                state.fileSize > 0
+                  ? Math.min(100, Math.round((state.uploadedBytes / state.fileSize) * 100))
+                  : 0;
+              return (
+                <div key={task.id} className="p-4 space-y-2.5 bg-slate-50/40">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-slate-900 truncate flex items-center gap-1.5">
+                        {state.status === 'completed' && (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                        )}
+                        <span className="truncate">{state.fileName}</span>
+                      </p>
+                      <p className="text-xs text-slate-600 tabular-nums mt-0.5">
+                        <span>{formatBytes(state.fileSize)}</span>
+                        <span aria-hidden="true"> · </span>
+                        <span>
+                          {task.mode === 'direct'
+                            ? task.targetLabel
+                              ? `Direct to ${task.targetLabel}`
+                              : 'Fast device transfer'
+                            : task.mode === 'multipart'
+                            ? 'DriveShield Inbox'
+                            : `DriveShield Inbox · ${formatBytes(state.chunkBytes)} chunk`}
+                        </span>
+                        {state.status === 'verifying' && (
+                          <>
+                            <span aria-hidden="true"> · </span>
+                            <span>Queued</span>
+                          </>
+                        )}
+                        {state.status === 'requesting_session' && (
+                          <>
+                            <span aria-hidden="true"> · </span>
+                            <span>{state.message || 'Starting...'}</span>
+                          </>
+                        )}
+                        {state.status === 'uploading' && (
+                          <>
+                            <span aria-hidden="true"> · </span>
+                            <span>
+                              {task.mode === 'multipart' ? 'Sending...' : `${pct}%`}
+                            </span>
+                            {state.speedBps > 0 && (
+                              <>
+                                <span aria-hidden="true"> · </span>
+                                <span>{formatSpeed(state.speedBps)}</span>
+                              </>
+                            )}
+                            {state.etaSeconds !== null && task.mode !== 'multipart' && (
+                              <>
+                                <span aria-hidden="true"> · </span>
+                                <span>{formatEta(state.etaSeconds)}</span>
+                              </>
+                            )}
+                          </>
+                        )}
+                        {state.status === 'paused' && (
+                          <>
+                            <span aria-hidden="true"> · </span>
+                            <span>Paused at {pct}%</span>
+                          </>
+                        )}
+                        {state.status === 'completed' && (
+                          <>
+                            <span aria-hidden="true"> · </span>
+                            <span className="text-emerald-700">
+                              {task.mode === 'direct' ? 'Delivered directly' : 'Sent'}
+                              {state.speedBps > 0 ? ` (${formatSpeed(state.speedBps)})` : ''}
+                            </span>
+                          </>
+                        )}
+                        {state.status === 'error' && state.message && (
+                          <>
+                            <span aria-hidden="true"> · </span>
+                            <span className="text-red-700">{state.message}</span>
+                          </>
+                        )}
+                      </p>
+                    </div>
 
-            {upload.chunkBytes > 0 && upload.status === 'uploading' && (
-              <p className="text-[11px] text-slate-500 font-mono tabular-nums">
-                Adaptive chunk: {formatBytes(upload.chunkBytes)} · Direct browser to Google Drive
-              </p>
-            )}
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {task.mode === 'resumable' &&
+                        (state.status === 'uploading' ||
+                          state.status === 'paused' ||
+                          state.status === 'error') && (
+                          <button
+                            type="button"
+                            onClick={() => handlePauseOrResume(task)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-800 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap min-h-[32px]"
+                          >
+                            {state.status === 'uploading' ? (
+                              <>
+                                <Pause className="w-3.5 h-3.5" />
+                                <span>Pause</span>
+                              </>
+                            ) : (
+                              <>
+                                <Play className="w-3.5 h-3.5" />
+                                <span>Resume</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                      <button
+                        type="button"
+                        onClick={() => handleCancelOrDismiss(task)}
+                        className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors"
+                        title={state.status === 'completed' ? 'Dismiss' : 'Cancel upload'}
+                        aria-label={state.status === 'completed' ? 'Dismiss' : 'Cancel upload'}
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {state.status !== 'completed' && (
+                    <div className="h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-200 ${
+                          state.status === 'error'
+                            ? 'bg-red-600'
+                            : state.status === 'paused'
+                            ? 'bg-amber-500'
+                            : 'bg-blue-700'
+                        }`}
+                        style={{
+                          width: `${
+                            state.status === 'requesting_session'
+                              ? 8
+                              : task.mode === 'multipart' && state.status === 'uploading'
+                              ? 65
+                              : pct
+                          }%`,
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
+
+      {/* Incoming Direct Device Transfers */}
+      {incomingDirect.length > 0 && (
+        <section className="space-y-3">
+          <h2 className="text-base font-semibold text-slate-900">
+            Incoming from your device
+          </h2>
+          <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100">
+            {incomingDirect.map(item => {
+              const pct =
+                item.fileSize > 0
+                  ? Math.min(100, Math.round((item.receivedBytes / item.fileSize) * 100))
+                  : 0;
+              return (
+                <div key={item.transferId} className="p-4 sm:p-5 space-y-2.5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-slate-900 truncate flex items-center gap-1.5">
+                        {item.status === 'completed' && (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                        )}
+                        <span className="truncate">{item.fileName}</span>
+                      </p>
+                      <p className="text-xs text-slate-600 tabular-nums mt-0.5">
+                        <span>{formatBytes(item.fileSize)}</span>
+                        <span aria-hidden="true"> · </span>
+                        <span>
+                          {item.status === 'completed'
+                            ? `Received from ${item.fromDeviceLabel}`
+                            : item.status === 'receiving'
+                            ? `Receiving from ${item.fromDeviceLabel} · ${pct}%`
+                            : `Connecting to ${item.fromDeviceLabel}...`}
+                        </span>
+                        {item.speedBps > 0 && (
+                          <>
+                            <span aria-hidden="true"> · </span>
+                            <span>{formatSpeed(item.speedBps)}</span>
+                          </>
+                        )}
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {item.status === 'completed' && item.blobUrl && (
+                        <a
+                          href={item.blobUrl}
+                          download={item.fileName}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap min-h-[34px]"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Save</span>
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onDismissIncoming(item.transferId)}
+                        className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors"
+                        aria-label="Dismiss incoming file"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                  {item.status !== 'completed' && (
+                    <div className="h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-blue-700 transition-all duration-200"
+                        style={{ width: `${item.status === 'connecting' ? 10 : pct}%` }}
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Synced Files Across Devices */}
       <section className="space-y-3">
@@ -773,8 +1191,6 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
                       <span className="font-mono text-slate-600">
                         {formatExactTimestamp(file.createdAt)}
                       </span>
-                      <span aria-hidden="true">·</span>
-                      <span>{formatRelativeTime(file.createdAt)}</span>
                       {file.autoDeleteAfterDownload && (
                         <>
                           <span aria-hidden="true">·</span>

@@ -2,15 +2,23 @@ import type {
   ClipboardDeviceRegister,
   ClipboardItem,
   DeviceDropFileItem,
+  DirectTransferSignal,
   HlcTimestamp,
+  OnlineDeviceInfo,
   SyncStatusState,
 } from '../types/app';
 
-export const HISTORY_LIMIT = 100;
+export const HOT_HISTORY_LIMIT = 50;
+export const HISTORY_LIMIT = HOT_HISTORY_LIMIT;
 const REGISTER_PREFIX = 'driveshield_clip_';
+const ARCHIVE_SHARD_PREFIX = 'driveshield_hist_';
+const IMAGE_PREFIX = 'driveshield_img_';
 const DEVICE_ID_KEY = 'driveshield_device_id_v1';
 const LOCAL_CACHE_KEY = 'driveshield_clip_cache_v1';
 const MAX_LOCAL_TOMBSTONES = 40;
+const ONLINE_WINDOW_MS = 35_000;
+const HEARTBEAT_INTERVAL_MS = 20_000;
+const SIGNAL_MAX_AGE_MS = 60_000;
 
 // ---------------------------------------------------------------------------
 // Hybrid Logical Clock (HLC) helpers for lock-free multi-device ordering
@@ -111,6 +119,47 @@ export function getSafeExternalUrl(raw: string): string | null {
   }
 }
 
+function shardNameForTimestamp(ts: number): string {
+  const d = new Date(ts || Date.now());
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  return `${ARCHIVE_SHARD_PREFIX}${y}_${m}.json`;
+}
+
+function pruneHistoryMapWithOverflow(map: Record<string, ClipboardItem>): {
+  kept: Record<string, ClipboardItem>;
+  overflow: ClipboardItem[];
+} {
+  const entries = Object.values(map).filter(item => item && item.hlc);
+  const activeSorted = entries
+    .filter(item => !item.deleted)
+    .sort((a, b) => compareHlc(b.hlc, a.hlc));
+  const activeKept = activeSorted.slice(0, HOT_HISTORY_LIMIT);
+  const overflow = activeSorted.slice(HOT_HISTORY_LIMIT);
+  const tombstones = entries
+    .filter(item => item.deleted)
+    .sort((a, b) => compareHlc(b.hlc, a.hlc))
+    .slice(0, MAX_LOCAL_TOMBSTONES);
+  const kept: Record<string, ClipboardItem> = {};
+  for (const item of [...activeKept, ...tombstones]) {
+    kept[item.id] = item;
+  }
+  return { kept, overflow };
+}
+
+function pruneSignalsMap(
+  map: Record<string, DirectTransferSignal> | undefined
+): Record<string, DirectTransferSignal> {
+  const now = Date.now();
+  const next: Record<string, DirectTransferSignal> = {};
+  for (const [id, sig] of Object.entries(map || {})) {
+    if (sig && sig.id && now - sig.createdAt <= SIGNAL_MAX_AGE_MS) {
+      next[id] = sig;
+    }
+  }
+  return next;
+}
+
 export function createEmptyRegister(deviceId: string): ClipboardDeviceRegister {
   return {
     schemaVersion: 1,
@@ -120,26 +169,12 @@ export function createEmptyRegister(deviceId: string): ClipboardDeviceRegister {
     liveHlc: { wall: 0, logical: 0, deviceId },
     items: {},
     history: {},
+    archivedShards: [],
     deviceFiles: {},
+    directSignals: {},
+    lastSeenAt: Date.now(),
     updatedAt: Date.now(),
   };
-}
-
-function pruneHistoryMap(map: Record<string, ClipboardItem>): Record<string, ClipboardItem> {
-  const entries = Object.values(map).filter(item => item && item.hlc);
-  const active = entries
-    .filter(item => !item.deleted)
-    .sort((a, b) => compareHlc(b.hlc, a.hlc))
-    .slice(0, HISTORY_LIMIT);
-  const tombstones = entries
-    .filter(item => item.deleted)
-    .sort((a, b) => compareHlc(b.hlc, a.hlc))
-    .slice(0, MAX_LOCAL_TOMBSTONES);
-  const next: Record<string, ClipboardItem> = {};
-  for (const item of [...active, ...tombstones]) {
-    next[item.id] = item;
-  }
-  return next;
 }
 
 function mergeRecordByHlc<T extends { hlc: HlcTimestamp }>(
@@ -161,14 +196,21 @@ function mergeRecordByHlc<T extends { hlc: HlcTimestamp }>(
 // CRDT merge: LWW-Register for liveText + LWW-Element-Set for pinned/history/files
 // ---------------------------------------------------------------------------
 
-export function mergeRegisters(registers: ClipboardDeviceRegister[]): {
+export function mergeRegisters(
+  registers: ClipboardDeviceRegister[],
+  ownDeviceId = '',
+  loadedArchiveItems: Iterable<ClipboardItem> = []
+): {
   liveText: string;
   liveHlc: HlcTimestamp;
   liveDeviceLabel: string;
   items: ClipboardItem[];
   history: ClipboardItem[];
+  archivedShards: string[];
   deviceFiles: DeviceDropFileItem[];
   activeDevices: number;
+  onlineDevices: OnlineDeviceInfo[];
+  remoteSignals: DirectTransferSignal[];
 } {
   let winningLive: { text: string; hlc: HlcTimestamp; label: string } = {
     text: '',
@@ -179,11 +221,45 @@ export function mergeRegisters(registers: ClipboardDeviceRegister[]): {
   const mergedItems = new Map<string, ClipboardItem>();
   const mergedHistory = new Map<string, ClipboardItem>();
   const mergedDeviceFiles = new Map<string, DeviceDropFileItem>();
+  const mergedShards = new Set<string>();
   const seenDevices = new Set<string>();
+  const onlineByDevice = new Map<string, OnlineDeviceInfo>();
+  const remoteSignals: DirectTransferSignal[] = [];
+  const now = Date.now();
+
+  // Seed loaded archive entries first so hot-register tombstones/updates win cleanly
+  for (const archItem of loadedArchiveItems) {
+    if (!archItem || !archItem.id || !archItem.hlc) continue;
+    const existing = mergedHistory.get(archItem.id);
+    if (!existing || compareHlc(archItem.hlc, existing.hlc) > 0) {
+      mergedHistory.set(archItem.id, archItem);
+    }
+  }
 
   for (const reg of registers) {
     if (!reg || typeof reg !== 'object') continue;
     seenDevices.add(reg.deviceId);
+    if (
+      ownDeviceId &&
+      reg.deviceId !== ownDeviceId &&
+      typeof reg.lastSeenAt === 'number' &&
+      now - reg.lastSeenAt <= ONLINE_WINDOW_MS
+    ) {
+      onlineByDevice.set(reg.deviceId, {
+        deviceId: reg.deviceId,
+        deviceLabel: reg.deviceLabel || reg.deviceId,
+        lastSeenAt: reg.lastSeenAt,
+      });
+    }
+
+    if (Array.isArray(reg.archivedShards)) {
+      for (const s of reg.archivedShards) {
+        if (typeof s === 'string' && s.startsWith(ARCHIVE_SHARD_PREFIX) && s.endsWith('.json')) {
+          mergedShards.add(s);
+        }
+      }
+    }
+
     if (reg.liveHlc && compareHlc(reg.liveHlc, winningLive.hlc) > 0) {
       winningLive = {
         text: typeof reg.liveText === 'string' ? reg.liveText : '',
@@ -221,6 +297,18 @@ export function mergeRegisters(registers: ClipboardDeviceRegister[]): {
         }
       }
     }
+
+    if (ownDeviceId && reg.deviceId !== ownDeviceId && reg.directSignals) {
+      for (const sig of Object.values(reg.directSignals)) {
+        if (
+          sig &&
+          sig.toDeviceId === ownDeviceId &&
+          now - sig.createdAt <= SIGNAL_MAX_AGE_MS
+        ) {
+          remoteSignals.push(sig);
+        }
+      }
+    }
   }
 
   const visibleItems = Array.from(mergedItems.values())
@@ -229,12 +317,16 @@ export function mergeRegisters(registers: ClipboardDeviceRegister[]): {
 
   const visibleHistory = Array.from(mergedHistory.values())
     .filter(item => !item.deleted)
-    .sort((a, b) => compareHlc(b.hlc, a.hlc))
-    .slice(0, HISTORY_LIMIT);
+    .sort((a, b) => compareHlc(b.hlc, a.hlc));
 
   const visibleDeviceFiles = Array.from(mergedDeviceFiles.values())
     .filter(file => !file.deleted)
     .sort((a, b) => compareHlc(b.hlc, a.hlc));
+
+  const archivedShards = Array.from(mergedShards).sort((a, b) => b.localeCompare(a));
+  const onlineDevices = Array.from(onlineByDevice.values()).sort(
+    (a, b) => b.lastSeenAt - a.lastSeenAt
+  );
 
   return {
     liveText: winningLive.text,
@@ -242,8 +334,11 @@ export function mergeRegisters(registers: ClipboardDeviceRegister[]): {
     liveDeviceLabel: winningLive.label,
     items: visibleItems,
     history: visibleHistory,
+    archivedShards,
     deviceFiles: visibleDeviceFiles,
     activeDevices: Math.max(1, seenDevices.size),
+    onlineDevices,
+    remoteSignals,
   };
 }
 
@@ -261,7 +356,9 @@ export function loadLocalRegisterCache(deviceId: string): ClipboardDeviceRegiste
         ...parsed,
         items: parsed.items || {},
         history: parsed.history || {},
+        archivedShards: Array.isArray(parsed.archivedShards) ? parsed.archivedShards : [],
         deviceFiles: parsed.deviceFiles || {},
+        directSignals: {},
       };
     }
   } catch {
@@ -271,13 +368,17 @@ export function loadLocalRegisterCache(deviceId: string): ClipboardDeviceRegiste
 }
 
 export function saveLocalRegisterCache(reg: ClipboardDeviceRegister): void {
+  const withoutSignals: ClipboardDeviceRegister = {
+    ...reg,
+    directSignals: undefined,
+  };
   try {
-    localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify(reg));
+    localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify(withoutSignals));
   } catch {
     // Limitless clipboard text can exceed localStorage quota; keep lightweight metadata locally
     try {
       const compact: ClipboardDeviceRegister = {
-        ...reg,
+        ...withoutSignals,
         liveText: '',
         history: {},
       };
@@ -298,8 +399,13 @@ export interface DriveClipboardSnapshot {
   liveDeviceLabel: string;
   items: ClipboardItem[];
   history: ClipboardItem[];
+  archivedShards: string[];
+  hasMoreHistory: boolean;
+  isLoadingArchive: boolean;
   deviceFiles: DeviceDropFileItem[];
   activeDevices: number;
+  onlineDevices: OnlineDeviceInfo[];
+  remoteSignals: DirectTransferSignal[];
   status: SyncStatusState;
 }
 
@@ -312,8 +418,16 @@ export class DriveClipboardEngine {
   private localRegister: ClipboardDeviceRegister;
   private remoteRegisters = new Map<string, ClipboardDeviceRegister>();
   private fileIdToDeviceId = new Map<string, string>();
+  private shardFileIds = new Map<string, string>();
+  private loadedShards = new Set<string>();
+  private loadedArchiveItems = new Map<string, ClipboardItem>();
+  private pendingArchiveQueue: ClipboardItem[] = [];
+  private isFlushingArchive = false;
+  private isLoadingArchive = false;
+  private imageCache = new Map<string, Blob>();
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private writeTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private historySnapshotTimer: ReturnType<typeof setTimeout> | null = null;
   private isDestroyed = false;
   private isWriting = false;
@@ -342,6 +456,10 @@ export class DriveClipboardEngine {
     return this.deviceId;
   }
 
+  getDeviceLabel(): string {
+    return this.deviceLabel;
+  }
+
   getLocalSnapshot(): DriveClipboardSnapshot {
     return this.buildSnapshot();
   }
@@ -350,8 +468,14 @@ export class DriveClipboardEngine {
     this.accessToken = accessToken;
     this.isDestroyed = false;
     this.lastActivityAt = Date.now();
+    this.localRegister = {
+      ...this.localRegister,
+      deviceLabel: this.deviceLabel,
+      lastSeenAt: Date.now(),
+    };
     this.emit();
     this.bootstrap().catch(err => this.handleError(err));
+    this.scheduleNextHeartbeat();
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', this.handleVisibilityChange);
     }
@@ -369,9 +493,11 @@ export class DriveClipboardEngine {
     this.accessToken = null;
     if (this.pollTimer) clearTimeout(this.pollTimer);
     if (this.writeTimer) clearTimeout(this.writeTimer);
+    if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
     if (this.historySnapshotTimer) clearTimeout(this.historySnapshotTimer);
     this.pollTimer = null;
     this.writeTimer = null;
+    this.heartbeatTimer = null;
     this.historySnapshotTimer = null;
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.handleVisibilityChange);
@@ -432,14 +558,18 @@ export class DriveClipboardEngine {
       hlc,
       createdAt: Date.now(),
     };
-    const nextHistory = pruneHistoryMap({
+    const { kept, overflow } = pruneHistoryMapWithOverflow({
       ...(this.localRegister.history || {}),
       [id]: entry,
     });
+    if (overflow.length > 0) {
+      this.queueOverflowForArchive(overflow);
+    }
     this.localRegister = {
       ...this.localRegister,
       deviceLabel: this.deviceLabel,
-      history: nextHistory,
+      history: kept,
+      lastSeenAt: Date.now(),
       updatedAt: Date.now(),
     };
     saveLocalRegisterCache(this.localRegister);
@@ -448,9 +578,338 @@ export class DriveClipboardEngine {
     return entry;
   }
 
+  async uploadClipboardImage(blob: Blob, name?: string): Promise<ClipboardItem | null> {
+    if (!this.accessToken || this.isDestroyed || blob.size === 0) return null;
+    let width: number | undefined;
+    let height: number | undefined;
+    try {
+      if (typeof createImageBitmap === 'function') {
+        const bmp = await createImageBitmap(blob);
+        width = bmp.width;
+        height = bmp.height;
+        bmp.close();
+      }
+    } catch {
+      // keep dimensions optional if browser cannot decode
+    }
+
+    const mime = blob.type || 'image/png';
+    const ext = mime.includes('jpeg') || mime.includes('jpg')
+      ? 'jpg'
+      : mime.includes('webp')
+      ? 'webp'
+      : mime.includes('gif')
+      ? 'gif'
+      : 'png';
+    const id = 'h_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+    const fileName = `${IMAGE_PREFIX}${id}.${ext}`;
+    const displayName = name || `clipboard_${new Date().toISOString().slice(11, 19).replace(/:/g, '-')}.${ext}`;
+
+    const boundary = 'ds_img_' + Math.random().toString(36).slice(2, 12);
+    const metadata = JSON.stringify({
+      name: fileName,
+      parents: ['appDataFolder'],
+      mimeType: mime,
+    });
+    const body = new Blob(
+      [
+        `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n`,
+        `--${boundary}\r\nContent-Type: ${mime}\r\n\r\n`,
+        blob,
+        `\r\n--${boundary}--`,
+      ],
+      { type: `multipart/related; boundary=${boundary}` }
+    );
+
+    const res = await this.authFetch(
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
+        body,
+      }
+    );
+    if (!res.ok) throw new Error(`Image sync failed (${res.status})`);
+    const data = (await res.json()) as { id?: string };
+    if (!data.id) throw new Error('Google Drive did not return an image ID.');
+
+    this.imageCache.set(data.id, blob);
+    this.lastActivityAt = Date.now();
+    const hlc = tickHlc(this.getLatestHlc(), this.deviceId);
+    const entry: ClipboardItem = {
+      id,
+      content: '',
+      kind: 'image',
+      pinned: false,
+      deleted: false,
+      deviceId: this.deviceId,
+      deviceLabel: this.deviceLabel,
+      hlc,
+      createdAt: Date.now(),
+      imageFileId: data.id,
+      imageMime: mime,
+      imageSize: blob.size,
+      imageName: displayName,
+      imageWidth: width,
+      imageHeight: height,
+    };
+
+    const { kept, overflow } = pruneHistoryMapWithOverflow({
+      ...(this.localRegister.history || {}),
+      [id]: entry,
+    });
+    if (overflow.length > 0) {
+      this.queueOverflowForArchive(overflow);
+    }
+    this.localRegister = {
+      ...this.localRegister,
+      deviceLabel: this.deviceLabel,
+      history: kept,
+      lastSeenAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    saveLocalRegisterCache(this.localRegister);
+    this.emit();
+    this.scheduleWrite(80);
+    return entry;
+  }
+
+  async downloadClipboardImage(imageFileId: string): Promise<Blob> {
+    const cached = this.imageCache.get(imageFileId);
+    if (cached) return cached;
+    const res = await this.authFetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(imageFileId)}?alt=media`
+    );
+    if (!res.ok) throw new Error(`Image unavailable (${res.status})`);
+    const blob = await res.blob();
+    this.imageCache.set(imageFileId, blob);
+    return blob;
+  }
+
+  private async deleteDriveAppFile(fileId: string | undefined): Promise<void> {
+    if (!fileId || !this.accessToken) return;
+    this.imageCache.delete(fileId);
+    try {
+      await this.authFetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`,
+        { method: 'DELETE' }
+      );
+    } catch {
+      // best-effort cleanup
+    }
+  }
+
+  publishSignal(signal: DirectTransferSignal): void {
+    this.lastActivityAt = Date.now();
+    const pruned = pruneSignalsMap(this.localRegister.directSignals);
+    pruned[signal.id] = signal;
+    this.localRegister = {
+      ...this.localRegister,
+      deviceLabel: this.deviceLabel,
+      directSignals: pruned,
+      lastSeenAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    this.scheduleWrite(40);
+  }
+
+  async loadOlderHistory(): Promise<number> {
+    if (!this.accessToken || this.isDestroyed || this.isLoadingArchive) return 0;
+    const snap = this.buildSnapshot();
+    const nextShard = snap.archivedShards.find(name => !this.loadedShards.has(name));
+    if (!nextShard) return 0;
+
+    this.isLoadingArchive = true;
+    this.emit();
+    try {
+      let fileId = this.shardFileIds.get(nextShard);
+      if (!fileId) {
+        const listRes = await this.authFetch(
+          `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&pageSize=10&q=${encodeURIComponent(
+            `name = '${nextShard}' and trashed = false`
+          )}&fields=files(id,name)`
+        );
+        if (listRes.ok) {
+          const listData = await listRes.json();
+          const hit = (listData.files || [])[0];
+          if (hit?.id) {
+            fileId = hit.id;
+            this.shardFileIds.set(nextShard, hit.id);
+          }
+        }
+      }
+      if (!fileId) {
+        this.loadedShards.add(nextShard);
+        return 0;
+      }
+
+      const res = await this.authFetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`
+      );
+      if (!res.ok) {
+        this.loadedShards.add(nextShard);
+        return 0;
+      }
+      const data = (await res.json()) as { items?: ClipboardItem[] };
+      const items = Array.isArray(data?.items) ? data.items : [];
+      for (const item of items) {
+        if (item && item.id && item.hlc) {
+          const ex = this.loadedArchiveItems.get(item.id);
+          if (!ex || compareHlc(item.hlc, ex.hlc) > 0) {
+            this.loadedArchiveItems.set(item.id, item);
+          }
+        }
+      }
+      this.loadedShards.add(nextShard);
+      return items.length;
+    } catch {
+      return 0;
+    } finally {
+      this.isLoadingArchive = false;
+      this.emit();
+    }
+  }
+
+  private queueOverflowForArchive(items: ClipboardItem[]): void {
+    for (const item of items) {
+      if (!item || item.deleted) continue;
+      this.loadedArchiveItems.set(item.id, item);
+      this.pendingArchiveQueue.push(item);
+    }
+    void this.flushArchiveQueue();
+  }
+
+  private async flushArchiveQueue(): Promise<void> {
+    if (this.isFlushingArchive || !this.accessToken || this.isDestroyed) return;
+    if (this.pendingArchiveQueue.length === 0) return;
+    this.isFlushingArchive = true;
+    try {
+      while (this.pendingArchiveQueue.length > 0 && this.accessToken && !this.isDestroyed) {
+        const batch = this.pendingArchiveQueue.splice(0, this.pendingArchiveQueue.length);
+        const byShard = new Map<string, ClipboardItem[]>();
+        for (const item of batch) {
+          const shard = shardNameForTimestamp(item.createdAt);
+          const list = byShard.get(shard) || [];
+          list.push(item);
+          byShard.set(shard, list);
+        }
+
+        const nextShards = new Set(this.localRegister.archivedShards || []);
+        for (const [shardName, entries] of byShard.entries()) {
+          await this.mergeIntoShard(shardName, entries);
+          nextShards.add(shardName);
+          this.loadedShards.add(shardName);
+        }
+
+        this.localRegister = {
+          ...this.localRegister,
+          archivedShards: Array.from(nextShards).sort((a, b) => b.localeCompare(a)),
+          updatedAt: Date.now(),
+        };
+        saveLocalRegisterCache(this.localRegister);
+        this.scheduleWrite(150);
+      }
+    } finally {
+      this.isFlushingArchive = false;
+    }
+  }
+
+  private async mergeIntoShard(shardName: string, incoming: ClipboardItem[]): Promise<void> {
+    let fileId = this.shardFileIds.get(shardName);
+    if (!fileId) {
+      const listRes = await this.authFetch(
+        `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&pageSize=10&q=${encodeURIComponent(
+          `name = '${shardName}' and trashed = false`
+        )}&fields=files(id,name)`
+      );
+      if (listRes.ok) {
+        const listData = await listRes.json();
+        const hit = (listData.files || [])[0];
+        if (hit?.id) {
+          fileId = hit.id;
+          this.shardFileIds.set(shardName, hit.id);
+        }
+      }
+    }
+
+    const merged = new Map<string, ClipboardItem>();
+    if (fileId) {
+      try {
+        const res = await this.authFetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`
+        );
+        if (res.ok) {
+          const existing = (await res.json()) as { items?: ClipboardItem[] };
+          for (const item of existing.items || []) {
+            if (item && item.id && item.hlc) merged.set(item.id, item);
+          }
+        }
+      } catch {
+        // overwrite only with new batch if unreadable
+      }
+    }
+
+    for (const item of incoming) {
+      const ex = merged.get(item.id);
+      if (!ex || compareHlc(item.hlc, ex.hlc) > 0) {
+        merged.set(item.id, item);
+      }
+    }
+
+    const payload = JSON.stringify({
+      schemaVersion: 1,
+      items: Array.from(merged.values()).sort((a, b) => compareHlc(b.hlc, a.hlc)),
+      updatedAt: Date.now(),
+    });
+
+    if (fileId) {
+      const res = await this.authFetch(
+        `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(fileId)}?uploadType=media`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+        }
+      );
+      if (res.status === 404) {
+        this.shardFileIds.delete(shardName);
+        fileId = undefined;
+      }
+    }
+
+    if (!fileId) {
+      const boundary = 'ds_shard_' + Math.random().toString(36).slice(2);
+      const metadata = JSON.stringify({
+        name: shardName,
+        parents: ['appDataFolder'],
+        mimeType: 'application/json',
+      });
+      const body =
+        `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n` +
+        `--${boundary}\r\nContent-Type: application/json\r\n\r\n${payload}\r\n` +
+        `--${boundary}--`;
+      const res = await this.authFetch(
+        'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
+          body,
+        }
+      );
+      if (res.ok) {
+        const created = (await res.json()) as { id?: string };
+        if (created.id) this.shardFileIds.set(shardName, created.id);
+      }
+    }
+  }
+
   deleteHistoryItem(id: string): void {
     this.lastActivityAt = Date.now();
     const merged = this.buildSnapshot().history.find(h => h.id === id);
+    if (merged?.imageFileId) {
+      void this.deleteDriveAppFile(merged.imageFileId);
+    }
+    this.loadedArchiveItems.delete(id);
     const baseHlc = merged?.hlc || this.getLatestHlc();
     const hlc = tickHlc(baseHlc, this.deviceId);
     const tombstone: ClipboardItem = {
@@ -464,13 +923,16 @@ export class DriveClipboardEngine {
       hlc,
       createdAt: Date.now(),
     };
-    const nextHistory = pruneHistoryMap({
+    const { kept, overflow } = pruneHistoryMapWithOverflow({
       ...(this.localRegister.history || {}),
       [id]: tombstone,
     });
+    if (overflow.length > 0) {
+      this.queueOverflowForArchive(overflow);
+    }
     this.localRegister = {
       ...this.localRegister,
-      history: nextHistory,
+      history: kept,
       updatedAt: Date.now(),
     };
     saveLocalRegisterCache(this.localRegister);
@@ -541,6 +1003,9 @@ export class DriveClipboardEngine {
   deleteItem(id: string): void {
     this.lastActivityAt = Date.now();
     const merged = this.buildSnapshot().items.find(i => i.id === id);
+    if (merged?.imageFileId) {
+      void this.deleteDriveAppFile(merged.imageFileId);
+    }
     const baseHlc = merged?.hlc || this.getLatestHlc();
     const hlc = tickHlc(baseHlc, this.deviceId);
     const tombstone: ClipboardItem = {
@@ -659,13 +1124,43 @@ export class DriveClipboardEngine {
     if (document.visibilityState === 'visible') {
       this.lastActivityAt = Date.now();
       if (this.pollTimer) clearTimeout(this.pollTimer);
+      this.sendHeartbeat();
       this.syncNow().catch(err => this.handleError(err));
       this.scheduleNextPoll();
-    } else if (this.pollTimer) {
-      clearTimeout(this.pollTimer);
-      this.pollTimer = null;
+      this.scheduleNextHeartbeat();
+    } else {
+      if (this.pollTimer) {
+        clearTimeout(this.pollTimer);
+        this.pollTimer = null;
+      }
+      if (this.heartbeatTimer) {
+        clearTimeout(this.heartbeatTimer);
+        this.heartbeatTimer = null;
+      }
     }
   };
+
+  private sendHeartbeat(): void {
+    if (this.isDestroyed || !this.accessToken) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    this.localRegister = {
+      ...this.localRegister,
+      deviceLabel: this.deviceLabel,
+      directSignals: pruneSignalsMap(this.localRegister.directSignals),
+      lastSeenAt: Date.now(),
+    };
+    this.scheduleWrite(120);
+  }
+
+  private scheduleNextHeartbeat(): void {
+    if (this.isDestroyed || !this.accessToken) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
+    this.heartbeatTimer = setTimeout(() => {
+      this.sendHeartbeat();
+      this.scheduleNextHeartbeat();
+    }, HEARTBEAT_INTERVAL_MS);
+  }
 
   private getLatestHlc(): HlcTimestamp {
     let latest = this.localRegister.liveHlc;
@@ -689,9 +1184,12 @@ export class DriveClipboardEngine {
 
   private buildSnapshot(): DriveClipboardSnapshot {
     const allRegisters = [this.localRegister, ...Array.from(this.remoteRegisters.values())];
-    const merged = mergeRegisters(allRegisters);
+    const merged = mergeRegisters(allRegisters, this.deviceId, this.loadedArchiveItems.values());
+    const hasMoreHistory = merged.archivedShards.some(name => !this.loadedShards.has(name));
     return {
       ...merged,
+      hasMoreHistory,
+      isLoadingArchive: this.isLoadingArchive,
       status: { ...this.status, activeDevices: merged.activeDevices },
     };
   }
@@ -730,10 +1228,10 @@ export class DriveClipboardEngine {
     const tokenData = await tokenRes.json();
     this.startPageToken = tokenData.startPageToken;
 
-    // 2. List all device register files in hidden appDataFolder
+    // 2. List all device register & monthly history shard files in hidden appDataFolder
     const listRes = await this.authFetch(
       `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&pageSize=100&q=${encodeURIComponent(
-        `name contains '${REGISTER_PREFIX}' and trashed = false`
+        `(name contains '${REGISTER_PREFIX}' or name contains '${ARCHIVE_SHARD_PREFIX}') and trashed = false`
       )}&fields=files(id,name,modifiedTime)`
     );
     if (!listRes.ok) throw new Error(`Failed to list sync registers (${listRes.status})`);
@@ -744,6 +1242,10 @@ export class DriveClipboardEngine {
 
     await Promise.all(
       files.map(async file => {
+        if (file.name.startsWith(ARCHIVE_SHARD_PREFIX) && file.name.endsWith('.json')) {
+          this.shardFileIds.set(file.name, file.id);
+          return;
+        }
         if (!file.name.startsWith(REGISTER_PREFIX) || !file.name.endsWith('.json')) return;
         const devId = file.name.slice(REGISTER_PREFIX.length, -'.json'.length);
         this.fileIdToDeviceId.set(file.id, devId);
@@ -758,9 +1260,18 @@ export class DriveClipboardEngine {
                 ? remoteOwn.liveText
                 : this.localRegister.liveText;
             const mergedItems = mergeRecordByHlc(remoteOwn.items, this.localRegister.items);
-            const mergedHistory = pruneHistoryMap(
+            const { kept: mergedHistory, overflow } = pruneHistoryMapWithOverflow(
               mergeRecordByHlc(remoteOwn.history, this.localRegister.history)
             );
+            if (overflow.length > 0) {
+              this.queueOverflowForArchive(overflow);
+            }
+            const mergedShards = Array.from(
+              new Set([
+                ...(remoteOwn.archivedShards || []),
+                ...(this.localRegister.archivedShards || []),
+              ])
+            ).sort((a, b) => b.localeCompare(a));
             const mergedDeviceFiles = mergeRecordByHlc(
               remoteOwn.deviceFiles,
               this.localRegister.deviceFiles
@@ -771,7 +1282,9 @@ export class DriveClipboardEngine {
               liveHlc: compareHlc(remoteOwn.liveHlc, this.localRegister.liveHlc) > 0 ? remoteOwn.liveHlc : nextHlc,
               items: mergedItems,
               history: mergedHistory,
+              archivedShards: mergedShards,
               deviceFiles: mergedDeviceFiles,
+              lastSeenAt: Date.now(),
             };
             saveLocalRegisterCache(this.localRegister);
           }
@@ -782,15 +1295,8 @@ export class DriveClipboardEngine {
       })
     );
 
-    // Ensure our own register exists on Drive
-    const hasLocalData =
-      Boolean(this.localRegister.liveText) ||
-      Object.keys(this.localRegister.items || {}).length > 0 ||
-      Object.keys(this.localRegister.history || {}).length > 0 ||
-      Object.keys(this.localRegister.deviceFiles || {}).length > 0;
-    if (!this.ownFileId && hasLocalData) {
-      await this.flushWrite();
-    }
+    // Ensure our own register exists on Drive and advertise presence for fast device transfer
+    await this.flushWrite();
 
     this.status = {
       phase: 'synced',
@@ -846,6 +1352,10 @@ export class DriveClipboardEngine {
           continue;
         }
 
+        if (name.startsWith(ARCHIVE_SHARD_PREFIX) && name.endsWith('.json')) {
+          this.shardFileIds.set(name, ch.fileId);
+          continue;
+        }
         if (!name.startsWith(REGISTER_PREFIX) || !name.endsWith('.json')) continue;
         const devId = name.slice(REGISTER_PREFIX.length, -'.json'.length);
         this.fileIdToDeviceId.set(ch.fileId, devId);
@@ -900,6 +1410,11 @@ export class DriveClipboardEngine {
     this.emit();
 
     try {
+      this.localRegister = {
+        ...this.localRegister,
+        directSignals: pruneSignalsMap(this.localRegister.directSignals),
+        lastSeenAt: Date.now(),
+      };
       const payload = JSON.stringify(this.localRegister);
       const fileName = `${REGISTER_PREFIX}${this.deviceId}.json`;
 

@@ -5,10 +5,15 @@ import {
   DriveClipboardEngine,
   type DriveClipboardSnapshot,
 } from './services/driveClipboardEngine';
+import {
+  DirectTransferService,
+  type IncomingDirectFile,
+} from './services/directTransferService';
 import type { GoogleAccountSession } from './types/app';
 import { ClipboardView } from './views/ClipboardView';
 import { DropLinksView } from './views/DropLinksView';
 import { PublicDropView } from './views/PublicDropView';
+import { PWAInstallButton } from './components/PWAInstallButton';
 
 declare global {
   interface Window {
@@ -75,12 +80,21 @@ export default function App() {
     () => `${window.location.pathname}${window.location.search}${window.location.hash}`
   );
   const [activeTab, setActiveTab] = useState<'clipboard' | 'drops'>('clipboard');
+  const [dropsInitialSubTab, setDropsInitialSubTab] = useState<'receive' | 'devices'>('receive');
   const [session, setSession] = useState<GoogleAccountSession | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [offlineOAuthEnabled, setOfflineOAuthEnabled] = useState(false);
+  const [hasMasterKey, setHasMasterKey] = useState<boolean>(true);
+  const [incomingDirect, setIncomingDirect] = useState<IncomingDirectFile[]>([]);
+  const [pendingSharedFiles, setPendingSharedFiles] = useState<File[]>([]);
+  const [pendingSharedImages, setPendingSharedImages] = useState<File[]>([]);
+  const [shareBanner, setShareBanner] = useState<string | null>(null);
 
   const engineRef = useRef<DriveClipboardEngine | null>(null);
+  const engineStartedRef = useRef<boolean>(false);
+  const directRef = useRef<DirectTransferService | null>(null);
+  const serverConfigPromiseRef = useRef<Promise<{ offlineEnabled: boolean; hasMasterKey: boolean }> | null>(null);
   const [clipboardSnap, setClipboardSnap] = useState<DriveClipboardSnapshot>(() => {
     const temp = new DriveClipboardEngine(() => {});
     return temp.getLocalSnapshot();
@@ -94,42 +108,207 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPop);
   }, []);
 
-  // Check if backend has offline OAuth credentials configured
+  // Check if backend has offline OAuth + persistent signing key configured
   useEffect(() => {
-    fetch('/api/auth/exchange')
+    const p = fetch('/api/auth/exchange')
       .then(r => (r.ok ? r.json() : null))
       .then(data => {
-        if (data?.offlineEnabled) setOfflineOAuthEnabled(true);
+        const offline = Boolean(data?.offlineEnabled);
+        const master = data?.hasMasterKey !== false;
+        setOfflineOAuthEnabled(offline);
+        setHasMasterKey(master);
+        return { offlineEnabled: offline, hasMasterKey: master };
       })
-      .catch(() => {
-        // ignore in offline mode
-      });
+      .catch(() => ({ offlineEnabled: false, hasMasterKey: true }));
+    serverConfigPromiseRef.current = p;
   }, []);
 
-  // Initialize pure Google Drive CRDT Live Clipboard engine
+  // Initialize pure Google Drive CRDT Live Clipboard + invisible Direct Transfer service
   useEffect(() => {
     const engine = new DriveClipboardEngine(
-      snap => setClipboardSnap(snap),
+      snap => {
+        setClipboardSnap(snap);
+        if (snap.remoteSignals.length > 0) {
+          directRef.current?.handleRemoteSignals(snap.remoteSignals);
+        }
+      },
       () => {
         setAuthError('Your Google Drive session expired. Click Connect Google to keep syncing.');
       }
     );
+    const direct = new DirectTransferService(
+      engine.getDeviceId(),
+      engine.getDeviceLabel(),
+      sig => engine.publishSignal(sig),
+      items => setIncomingDirect(items)
+    );
     engineRef.current = engine;
+    directRef.current = direct;
     setClipboardSnap(engine.getLocalSnapshot());
     return () => {
+      direct.destroy();
       engine.stop();
+      directRef.current = null;
       engineRef.current = null;
     };
   }, []);
 
-  // Start or refresh sync when owner signs in
+  // Start once on sign-in; silently swap token on hourly background refreshes
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine) return;
     if (session?.accessToken) {
-      engine.start(session.accessToken);
+      if (!engineStartedRef.current) {
+        engineStartedRef.current = true;
+        engine.start(session.accessToken);
+      } else {
+        engine.updateToken(session.accessToken);
+      }
     }
   }, [session?.accessToken]);
+
+  // Silently renew Google access token 5 min before 1h expiry so active sessions stay connected 24/7
+  useEffect(() => {
+    if (!session?.refreshToken || !session.expiresAt) return;
+    const msUntilRefresh = Math.max(15_000, session.expiresAt - Date.now() - 5 * 60_000);
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch('/api/auth/refresh', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refreshToken: session.refreshToken }),
+        });
+        const data = await res.json();
+        if (cancelled) return;
+        if (res.ok && data.accessToken) {
+          setSession(prev =>
+            prev
+              ? {
+                  ...prev,
+                  accessToken: data.accessToken,
+                  expiresAt: Date.now() + (data.expiresIn || 3600) * 1000,
+                }
+              : prev
+          );
+          setAuthError(null);
+        } else {
+          setAuthError(data.error || 'Google session expired. Click Sign in to reconnect.');
+        }
+      } catch {
+        // keep current token until next manual sync or retry
+      }
+    }, msUntilRefresh);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [session?.refreshToken, session?.expiresAt]);
+
+  // Consume Android / OS Share Target items routed by /sw.js to /?shared=1
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('shared') !== '1') return;
+
+    const cleanUrl = () => {
+      params.delete('shared');
+      const next = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', next);
+    };
+
+    if (typeof caches === 'undefined') {
+      cleanUrl();
+      return;
+    }
+
+    (async () => {
+      try {
+        const cache = await caches.open('ds-shared-target-v1');
+        const metaRes = await cache.match('/__ds_shared_meta');
+        if (!metaRes) {
+          cleanUrl();
+          return;
+        }
+        const meta = (await metaRes.json()) as {
+          title?: string;
+          text?: string;
+          url?: string;
+          files?: Array<{ key: string; name: string; type: string; size: number }>;
+        };
+
+        const loadedImages: File[] = [];
+        const loadedFiles: File[] = [];
+        for (const fMeta of meta.files || []) {
+          const fRes = await cache.match(fMeta.key);
+          if (!fRes) continue;
+          const blob = await fRes.blob();
+          const file = new File([blob], fMeta.name || 'shared_file', {
+            type: fMeta.type || blob.type || 'application/octet-stream',
+          });
+          if (file.type.startsWith('image/')) {
+            loadedImages.push(file);
+          } else {
+            loadedFiles.push(file);
+          }
+        }
+
+        const keys = await cache.keys();
+        await Promise.all(keys.map(k => cache.delete(k)));
+        cleanUrl();
+
+        const sharedText = [meta.url, meta.text, meta.title]
+          .filter(Boolean)
+          .find(v => String(v).trim().length > 0);
+        if (sharedText && loadedFiles.length === 0 && loadedImages.length === 0) {
+          engineRef.current?.setLiveText(sharedText);
+          engineRef.current?.recordHistory(sharedText);
+          setActiveTab('clipboard');
+          setShareBanner('Shared text loaded into your Live Clipboard.');
+          return;
+        }
+        if (sharedText) {
+          engineRef.current?.setLiveText(sharedText);
+          engineRef.current?.recordHistory(sharedText);
+        }
+
+        if (loadedImages.length > 0) {
+          setPendingSharedImages(prev => [...prev, ...loadedImages]);
+          setActiveTab('clipboard');
+          setShareBanner(
+            session?.accessToken
+              ? 'Syncing shared image to your Clipboard...'
+              : 'Sign in with Google Drive to finish syncing the shared image.'
+          );
+        }
+        if (loadedFiles.length > 0) {
+          setPendingSharedFiles(prev => [...prev, ...loadedFiles]);
+          setActiveTab('drops');
+          setDropsInitialSubTab('devices');
+          setShareBanner(
+            session?.accessToken
+              ? 'Sending shared file to your devices...'
+              : 'Sign in with Google Drive to send the shared file.'
+          );
+        }
+      } catch {
+        cleanUrl();
+      }
+    })();
+  }, []);
+
+  // Once signed in, automatically flush any shared images captured from OS Share sheet
+  useEffect(() => {
+    if (!session?.accessToken || pendingSharedImages.length === 0 || !engineRef.current) return;
+    const batch = [...pendingSharedImages];
+    setPendingSharedImages([]);
+    (async () => {
+      for (const img of batch) {
+        await engineRef.current?.uploadClipboardImage(img, img.name).catch(() => {});
+      }
+      setShareBanner('Shared image synced across your devices.');
+    })();
+  }, [session?.accessToken, pendingSharedImages]);
 
   const navigate = useCallback((nextPath: string) => {
     window.history.pushState({}, '', nextPath);
@@ -137,7 +316,7 @@ export default function App() {
   }, []);
 
   const handleSignIn = useCallback(
-    (preferOffline = false) => {
+    async (preferOffline = false) => {
       setAuthError(null);
       if (!window.google?.accounts?.oauth2) {
         setAuthError('Google Sign-In is still loading. Please try again in a moment.');
@@ -145,8 +324,19 @@ export default function App() {
       }
       setIsSigningIn(true);
 
-      // Use Authorization Code flow when offline OAuth is configured on the server
-      if (preferOffline && offlineOAuthEnabled) {
+      // Ensure we know server offline OAuth readiness even if user clicks Sign In immediately
+      let offlineReady = offlineOAuthEnabled;
+      if (serverConfigPromiseRef.current) {
+        try {
+          const cfg = await serverConfigPromiseRef.current;
+          offlineReady = cfg.offlineEnabled;
+        } catch {
+          // keep current boolean
+        }
+      }
+
+      // Use Authorization Code flow whenever offline OAuth is configured on the server
+      if ((preferOffline || offlineReady) && offlineReady) {
         const codeClient = window.google.accounts.oauth2.initCodeClient({
           client_id: CLIENT_ID,
           scope: SCOPES,
@@ -165,7 +355,7 @@ export default function App() {
               const exRes = await fetch('/api/auth/exchange', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ code: resp.code, redirectUri: 'postmessage' }),
+                body: JSON.stringify({ code: resp.code }),
               });
               const exData = await exRes.json();
               if (!exRes.ok || !exData.accessToken) {
@@ -178,6 +368,11 @@ export default function App() {
                 refreshToken: exData.refreshToken,
                 expiresAt: Date.now() + (exData.expiresIn || 3600) * 1000,
               });
+              if (!exData.refreshToken) {
+                setAuthError(
+                  'Signed in, but Google did not return a 24/7 refresh token. Remove DriveShield from your Google Account Third-Party Access and sign in once more.'
+                );
+              }
             } catch (err) {
               setAuthError(err instanceof Error ? err.message : 'Sign-in failed.');
             } finally {
@@ -225,7 +420,10 @@ export default function App() {
   );
 
   const handleSignOut = () => {
+    directRef.current?.destroy();
     engineRef.current?.stop();
+    engineStartedRef.current = false;
+    setIncomingDirect([]);
     setSession(null);
     setAuthError(null);
   };
@@ -321,6 +519,19 @@ export default function App() {
         </div>
       )}
 
+      {shareBanner && (
+        <div className="bg-blue-50 border-b border-blue-200 px-4 sm:px-6 py-2.5 flex items-center justify-between gap-3 text-xs text-blue-900">
+          <span>{shareBanner}</span>
+          <button
+            onClick={() => setShareBanner(null)}
+            className="text-blue-700 hover:text-blue-900 shrink-0"
+            aria-label="Dismiss notice"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       <main className="flex-1 flex flex-col">
         {activeTab === 'clipboard' ? (
           <ClipboardView
@@ -329,9 +540,19 @@ export default function App() {
             liveDeviceLabel={clipboardSnap.liveDeviceLabel}
             items={clipboardSnap.items}
             history={clipboardSnap.history}
+            hasMoreHistory={clipboardSnap.hasMoreHistory}
+            isLoadingArchive={clipboardSnap.isLoadingArchive}
             status={clipboardSnap.status}
             onLiveTextChange={text => engineRef.current?.setLiveText(text)}
             onRecordHistory={text => engineRef.current?.recordHistory(text)}
+            onUploadImage={async (blob, name) => {
+              await engineRef.current?.uploadClipboardImage(blob, name);
+            }}
+            onDownloadImage={imageFileId => {
+              if (!engineRef.current) return Promise.reject(new Error('Sync engine not ready'));
+              return engineRef.current.downloadClipboardImage(imageFileId);
+            }}
+            onLoadOlderHistory={() => engineRef.current?.loadOlderHistory() || Promise.resolve(0)}
             onPinItem={text => engineRef.current?.pinItem(text)}
             onDeleteItem={id => engineRef.current?.deleteItem(id)}
             onDeleteHistoryItem={id => engineRef.current?.deleteHistoryItem(id)}
@@ -344,8 +565,19 @@ export default function App() {
           <DropLinksView
             session={session}
             offlineOAuthEnabled={offlineOAuthEnabled}
+            hasMasterKey={hasMasterKey}
             deviceFiles={clipboardSnap.deviceFiles}
             currentDeviceId={engineRef.current?.getDeviceId() || ''}
+            onlineDevices={clipboardSnap.onlineDevices}
+            incomingDirect={incomingDirect}
+            onDismissIncoming={id => directRef.current?.dismissIncoming(id)}
+            onTryDirectTransfer={(file, targetDeviceId, onProgress) => {
+              if (!directRef.current) return Promise.resolve({ delivered: false, speedBps: 0 });
+              return directRef.current.sendFileDirect(file, targetDeviceId, onProgress);
+            }}
+            pendingSharedFiles={pendingSharedFiles}
+            onConsumeSharedFiles={() => setPendingSharedFiles([])}
+            initialSubTab={dropsInitialSubTab}
             onAddDeviceFile={meta => engineRef.current?.addDeviceFile(meta)}
             onDeleteDeviceFile={id => engineRef.current?.deleteDeviceFile(id)}
             onSyncNow={() => engineRef.current?.syncNow()}
@@ -358,6 +590,7 @@ export default function App() {
       <footer className="border-t border-slate-200 bg-white px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
         <span>Data stays in your own Google Drive</span>
         <div className="flex items-center gap-3">
+          <PWAInstallButton />
           <a href="/privacy" target="_blank" rel="noopener noreferrer" className="hover:text-slate-800 transition-colors">
             Privacy Policy
           </a>

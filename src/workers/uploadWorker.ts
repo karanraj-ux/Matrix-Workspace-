@@ -90,11 +90,12 @@ function parseRangeEnd(rangeHeader: string | null): number | null {
 }
 
 interface WorkerCommand {
-  type: 'prepare' | 'upload' | 'pause';
+  type: 'prepare' | 'fingerprint' | 'pow' | 'upload' | 'pause';
   file?: File;
   challenge?: { nonce: string; ts: number; difficulty: number };
   sessionUri?: string;
   startOffset?: number;
+  initialChunkBytes?: number;
 }
 
 let isPaused = false;
@@ -130,6 +131,46 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
     return;
   }
 
+  if (msg.type === 'fingerprint' && msg.file) {
+    try {
+      self.postMessage({ type: 'stage', stage: 'verifying' });
+      const headerHex = await readMagicHeaderHex(msg.file);
+      const fingerprint = await computeFastFingerprint(msg.file);
+      self.postMessage({
+        type: 'fingerprinted',
+        headerHex,
+        fingerprint,
+      });
+    } catch (err) {
+      self.postMessage({
+        type: 'error',
+        error: err instanceof Error ? err.message : 'File check failed',
+      });
+    }
+    return;
+  }
+
+  if (msg.type === 'pow' && msg.challenge) {
+    try {
+      self.postMessage({ type: 'stage', stage: 'hashing' });
+      const solution = await solvePow(
+        msg.challenge.nonce,
+        msg.challenge.ts,
+        msg.challenge.difficulty
+      );
+      self.postMessage({
+        type: 'pow_solved',
+        powSolution: solution,
+      });
+    } catch (err) {
+      self.postMessage({
+        type: 'error',
+        error: err instanceof Error ? err.message : 'Challenge failed',
+      });
+    }
+    return;
+  }
+
   if (msg.type === 'prepare' && msg.file && msg.challenge) {
     try {
       self.postMessage({ type: 'stage', stage: 'verifying' });
@@ -162,7 +203,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
     const sessionUri = msg.sessionUri;
     const totalSize = file.size;
     let offset = Math.max(0, msg.startOffset || 0);
-    let chunkSize = INITIAL_CHUNK;
+    let chunkSize = msg.initialChunkBytes ? alignTo256KB(msg.initialChunkBytes) : INITIAL_CHUNK;
     let retries = 0;
 
     // Reconcile server offset if resuming an existing session
@@ -234,11 +275,15 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           const rangeEnd = parseRangeEnd(res.headers.get('Range') || res.headers.get('range'));
           offset = rangeEnd !== null ? rangeEnd + 1 : end;
 
-          // AIMD: scale chunk size up on fast clean chunks toward native max speed
-          if (elapsedSec < 1.5 && chunkSize < MAX_CHUNK) {
-            chunkSize = alignTo256KB(chunkSize * 2);
-          } else if (elapsedSec > 8 && chunkSize > MIN_CHUNK) {
-            chunkSize = alignTo256KB(chunkSize / 2);
+          // Throughput-targeting auto-scaler: aim for ~2.5s per HTTP request
+          // (fast fiber jumps quickly to 32-128 MB, weak mobile settles to 512 KB-4 MB)
+          const idealChunk = alignTo256KB(smoothedSpeed * 2.5);
+          if (idealChunk > chunkSize) {
+            // Ramp up aggressively up to 2x per clean chunk
+            chunkSize = alignTo256KB(Math.min(idealChunk, chunkSize * 2));
+          } else if (elapsedSec > 6 && idealChunk < chunkSize) {
+            // Trim gracefully on slower links to avoid expensive retries
+            chunkSize = alignTo256KB(Math.max(MIN_CHUNK, idealChunk));
           }
 
           const remaining = Math.max(0, totalSize - offset);

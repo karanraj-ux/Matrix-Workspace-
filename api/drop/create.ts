@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {
+  hashPasscode,
   isOfflineOAuthConfigured,
   isPersistentKeyConfigured,
   isValidDriveId,
@@ -23,6 +24,12 @@ export default async function handler(req: any, res: any) {
       maxBytes,
       allowText,
       ownerEmail,
+      expiresAt,
+      passcode,
+      maxFiles,
+      maxTotalBytes,
+      blockDuplicates,
+      requireSenderName,
     } = body;
 
     if (!isValidDriveId(folderId)) {
@@ -59,6 +66,40 @@ export default async function handler(req: any, res: any) {
         ? Math.min(50 * 1024 * 1024 * 1024, Math.max(1 * 1024 * 1024, Math.floor(parsedMax)))
         : 10 * 1024 * 1024 * 1024;
 
+    let safeExpiresAt: number | null = null;
+    if (expiresAt !== undefined && expiresAt !== null && expiresAt !== '') {
+      const parsedExp = Number(expiresAt);
+      if (!Number.isFinite(parsedExp) || parsedExp <= Date.now() + 60_000) {
+        return res.status(400).json({ error: 'Expiry time must be at least 1 minute in the future.' });
+      }
+      safeExpiresAt = Math.floor(parsedExp);
+    }
+
+    let safeMaxFiles: number | null = null;
+    if (maxFiles !== undefined && maxFiles !== null && maxFiles !== '') {
+      const parsedCount = Number(maxFiles);
+      if (Number.isFinite(parsedCount) && parsedCount > 0) {
+        safeMaxFiles = Math.min(500, Math.floor(parsedCount));
+      }
+    }
+
+    let safeMaxTotalBytes: number | null = null;
+    if (maxTotalBytes !== undefined && maxTotalBytes !== null && maxTotalBytes !== '') {
+      const parsedTotal = Number(maxTotalBytes);
+      if (Number.isFinite(parsedTotal) && parsedTotal > 0) {
+        safeMaxTotalBytes = Math.min(500 * 1024 * 1024 * 1024, Math.floor(parsedTotal));
+      }
+    }
+
+    const trimmedPasscode = typeof passcode === 'string' ? passcode.trim() : '';
+    if (trimmedPasscode && trimmedPasscode.length < 4) {
+      return res.status(400).json({ error: 'Passcode must be at least 4 characters.' });
+    }
+    const passcodeHash = trimmedPasscode ? hashPasscode(trimmedPasscode.slice(0, 64)) : undefined;
+
+    const safeBlockDuplicates = blockDuplicates !== false;
+    const safeRequireSenderName = Boolean(requireSenderName);
+
     const id = 'dl_' + crypto.randomBytes(8).toString('hex');
     const cleanLabel = sanitizeFilename(label || folderMeta.name || 'Blind Drop', 'Blind Drop').slice(0, 80);
     const cleanFolderName = sanitizeFilename(folderName || folderMeta.name || 'Drive Folder', 'Drive Folder').slice(0, 80);
@@ -76,6 +117,12 @@ export default async function handler(req: any, res: any) {
       credType: useOffline ? 'refresh' : 'access',
       cred: useOffline ? refreshToken : accessToken,
       ownerEmail: typeof ownerEmail === 'string' ? ownerEmail.slice(0, 120) : undefined,
+      expiresAt: safeExpiresAt,
+      passcodeHash,
+      maxFiles: safeMaxFiles,
+      maxTotalBytes: safeMaxTotalBytes,
+      blockDuplicates: safeBlockDuplicates,
+      requireSenderName: safeRequireSenderName,
     });
 
     return res.status(200).json({
@@ -89,6 +136,12 @@ export default async function handler(req: any, res: any) {
       revocationEpoch: 1,
       isOfflineCapable: useOffline,
       isPersistentServerKey: isPersistentKeyConfigured(),
+      expiresAt: safeExpiresAt,
+      hasPasscode: Boolean(passcodeHash),
+      maxFiles: safeMaxFiles,
+      maxTotalBytes: safeMaxTotalBytes,
+      blockDuplicates: safeBlockDuplicates,
+      requireSenderName: safeRequireSenderName,
     });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to create drop link' });

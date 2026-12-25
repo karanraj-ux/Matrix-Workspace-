@@ -6,7 +6,9 @@ import type {
   DriveFolderOption,
   DropLinkRecord,
   GoogleAccountSession,
+  OnlineDeviceInfo,
 } from '../types/app';
+import type { IncomingDirectFile } from '../services/directTransferService';
 import {
   addLinkToRegistry,
   deleteLinkFromRegistry,
@@ -15,12 +17,13 @@ import {
   loadDropLinkRegistry,
   revokeLinkInRegistry,
 } from '../services/driveDropRegistry';
-import { formatBytes, formatRelativeTime } from '../utils/formatters';
+import { formatBytes, formatExactTimestamp, formatExpiryCutoff } from '../utils/formatters';
 import { MyDevicesPanel } from '../components/MyDevicesPanel';
 
 interface DropLinksViewProps {
   session: GoogleAccountSession | null;
   offlineOAuthEnabled: boolean;
+  hasMasterKey?: boolean;
   deviceFiles: DeviceDropFileItem[];
   currentDeviceId: string;
   onAddDeviceFile: (meta: {
@@ -33,8 +36,19 @@ interface DropLinksViewProps {
   }) => void;
   onDeleteDeviceFile: (id: string) => void;
   onSyncNow: () => void;
+  onlineDevices: OnlineDeviceInfo[];
+  incomingDirect: IncomingDirectFile[];
+  onDismissIncoming: (transferId: string) => void;
+  onTryDirectTransfer: (
+    file: File,
+    targetDeviceId: string,
+    onProgress: (uploadedBytes: number, speedBps: number) => void
+  ) => Promise<{ delivered: boolean; speedBps: number }>;
   onSignIn: (requestOffline?: boolean) => void;
   onNavigateToDrop: (token: string) => void;
+  initialSubTab?: 'receive' | 'devices';
+  pendingSharedFiles?: File[];
+  onConsumeSharedFiles?: () => void;
 }
 
 const SIZE_OPTIONS = [
@@ -44,18 +58,70 @@ const SIZE_OPTIONS = [
   { label: '50 GB', bytes: 50 * 1024 * 1024 * 1024 },
 ];
 
+const MAX_FILES_OPTIONS = [
+  { label: 'Unlimited', value: '' },
+  { label: '1 (single use)', value: '1' },
+  { label: '5 uploads', value: '5' },
+  { label: '20 uploads', value: '20' },
+  { label: '50 uploads', value: '50' },
+];
+
+const TOTAL_QUOTA_OPTIONS = [
+  { label: 'Unlimited', value: '' },
+  { label: '1 GB total', value: String(1 * 1024 * 1024 * 1024) },
+  { label: '5 GB total', value: String(5 * 1024 * 1024 * 1024) },
+  { label: '20 GB total', value: String(20 * 1024 * 1024 * 1024) },
+  { label: '50 GB total', value: String(50 * 1024 * 1024 * 1024) },
+];
+
+type ExpiryPreset = 'never' | '1h' | '12h' | 'tonight' | '24h' | '7d' | 'custom';
+
+function computeExpiryTimestamp(preset: ExpiryPreset, customLocalValue: string): number | null {
+  const now = Date.now();
+  if (preset === 'never') return null;
+  if (preset === '1h') return now + 60 * 60 * 1000;
+  if (preset === '12h') return now + 12 * 60 * 60 * 1000;
+  if (preset === '24h') return now + 24 * 60 * 60 * 1000;
+  if (preset === '7d') return now + 7 * 24 * 60 * 60 * 1000;
+  if (preset === 'tonight') {
+    const end = new Date();
+    end.setHours(23, 59, 59, 0);
+    if (end.getTime() <= now + 60_000) {
+      end.setDate(end.getDate() + 1);
+    }
+    return end.getTime();
+  }
+  if (preset === 'custom' && customLocalValue) {
+    const parsed = new Date(customLocalValue).getTime();
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
 export const DropLinksView: React.FC<DropLinksViewProps> = ({
   session,
   offlineOAuthEnabled,
+  hasMasterKey = true,
   deviceFiles,
   currentDeviceId,
   onAddDeviceFile,
   onDeleteDeviceFile,
   onSyncNow,
+  onlineDevices,
+  incomingDirect,
+  onDismissIncoming,
+  onTryDirectTransfer,
   onSignIn,
   onNavigateToDrop,
+  initialSubTab = 'receive',
+  pendingSharedFiles,
+  onConsumeSharedFiles,
 }) => {
-  const [subTab, setSubTab] = useState<'receive' | 'devices'>('receive');
+  const [subTab, setSubTab] = useState<'receive' | 'devices'>(initialSubTab);
+
+  useEffect(() => {
+    if (initialSubTab === 'devices') setSubTab('devices');
+  }, [initialSubTab]);
   const [folders, setFolders] = useState<DriveFolderOption[]>([]);
   const [links, setLinks] = useState<DropLinkRecord[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -69,6 +135,13 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
   const [label, setLabel] = useState('');
   const [maxBytes, setMaxBytes] = useState(SIZE_OPTIONS[2].bytes);
   const [allowText, setAllowText] = useState(true);
+  const [expiryPreset, setExpiryPreset] = useState<ExpiryPreset>('never');
+  const [customExpiry, setCustomExpiry] = useState('');
+  const [passcode, setPasscode] = useState('');
+  const [maxFiles, setMaxFiles] = useState('');
+  const [maxTotalBytes, setMaxTotalBytes] = useState('');
+  const [blockDuplicates, setBlockDuplicates] = useState(true);
+  const [requireSenderName, setRequireSenderName] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
 
   // Feedback & QR modal
@@ -132,6 +205,14 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
         }
       }
 
+      const expiresAt = computeExpiryTimestamp(expiryPreset, customExpiry);
+      if (expiryPreset === 'custom' && (!expiresAt || expiresAt <= Date.now() + 60_000)) {
+        throw new Error('Choose a valid future date and time for expiry.');
+      }
+      if (passcode.trim() && passcode.trim().length < 4) {
+        throw new Error('Passcode must be at least 4 characters.');
+      }
+
       const res = await fetch('/api/drop/create', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -144,6 +225,12 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
           maxBytes,
           allowText,
           ownerEmail: session.email,
+          expiresAt,
+          passcode: passcode.trim() || undefined,
+          maxFiles: maxFiles ? Number(maxFiles) : null,
+          maxTotalBytes: maxTotalBytes ? Number(maxTotalBytes) : null,
+          blockDuplicates,
+          requireSenderName,
         }),
       });
       const data = await res.json();
@@ -161,11 +248,19 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
         createdAt: Date.now(),
         token: data.token,
         isOfflineCapable: Boolean(data.isOfflineCapable),
+        expiresAt: data.expiresAt ?? null,
+        hasPasscode: Boolean(data.hasPasscode),
+        maxFiles: data.maxFiles ?? null,
+        maxTotalBytes: data.maxTotalBytes ?? null,
+        blockDuplicates: data.blockDuplicates !== false,
+        requireSenderName: Boolean(data.requireSenderName),
       };
 
       const updatedRegistry = await addLinkToRegistry(session.accessToken, record);
       setLinks(updatedRegistry.links);
       setLabel('');
+      setPasscode('');
+      setCustomExpiry('');
 
       if (!data.isOfflineCapable) {
         setWarning(
@@ -294,6 +389,12 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
           session={session}
           deviceFiles={deviceFiles}
           currentDeviceId={currentDeviceId}
+          onlineDevices={onlineDevices}
+          incomingDirect={incomingDirect}
+          onDismissIncoming={onDismissIncoming}
+          onTryDirectTransfer={onTryDirectTransfer}
+          pendingSharedFiles={pendingSharedFiles}
+          onConsumeSharedFiles={onConsumeSharedFiles}
           onAddDeviceFile={onAddDeviceFile}
           onDeleteDeviceFile={onDeleteDeviceFile}
           onSyncNow={onSyncNow}
@@ -397,51 +498,182 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
-          <div className="flex flex-wrap items-center gap-4">
-            <div className="flex items-center gap-2">
-              <label htmlFor="max-size" className="text-xs font-medium text-slate-700 whitespace-nowrap">
-                Max file size
+        {/* Protection, Expiry & Anti-Abuse Limits */}
+        <div className="pt-4 border-t border-slate-100 space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+            <div className="space-y-1.5">
+              <label htmlFor="expiry-preset" className="text-xs font-medium text-slate-700 block">
+                Link expires
               </label>
               <select
-                id="max-size"
-                value={maxBytes}
-                onChange={e => setMaxBytes(Number(e.target.value))}
-                className="px-2.5 py-1.5 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[38px] tabular-nums"
+                id="expiry-preset"
+                value={expiryPreset}
+                onChange={e => setExpiryPreset(e.target.value as ExpiryPreset)}
+                className="w-full px-2.5 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[40px]"
               >
-                {SIZE_OPTIONS.map(opt => (
-                  <option key={opt.bytes} value={opt.bytes}>
+                <option value="never">Never</option>
+                <option value="1h">In 1 hour</option>
+                <option value="12h">In 12 hours</option>
+                <option value="tonight">Tonight 11:59 PM</option>
+                <option value="24h">In 24 hours</option>
+                <option value="7d">In 7 days</option>
+                <option value="custom">Custom date & time</option>
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="max-files" className="text-xs font-medium text-slate-700 block">
+                Upload count limit
+              </label>
+              <select
+                id="max-files"
+                value={maxFiles}
+                onChange={e => setMaxFiles(e.target.value)}
+                className="w-full px-2.5 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[40px]"
+              >
+                {MAX_FILES_OPTIONS.map(opt => (
+                  <option key={opt.label} value={opt.value}>
                     {opt.label}
                   </option>
                 ))}
               </select>
             </div>
 
-            <label className="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer select-none">
+            <div className="space-y-1.5">
+              <label htmlFor="max-total" className="text-xs font-medium text-slate-700 block">
+                Total link quota
+              </label>
+              <select
+                id="max-total"
+                value={maxTotalBytes}
+                onChange={e => setMaxTotalBytes(e.target.value)}
+                className="w-full px-2.5 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[40px]"
+              >
+                {TOTAL_QUOTA_OPTIONS.map(opt => (
+                  <option key={opt.label} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="link-passcode" className="text-xs font-medium text-slate-700 block">
+                Passcode (optional)
+              </label>
               <input
-                type="checkbox"
-                checked={allowText}
-                onChange={e => setAllowText(e.target.checked)}
-                className="w-4 h-4 rounded border-slate-300 text-blue-700"
+                id="link-passcode"
+                type="password"
+                value={passcode}
+                onChange={e => setPasscode(e.target.value)}
+                maxLength={64}
+                placeholder="Min 4 characters"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[40px]"
               />
-              <span>Allow text notes</span>
-            </label>
+            </div>
           </div>
 
-          <button
-            type="submit"
-            disabled={isCreating}
-            className="inline-flex items-center gap-1.5 px-5 py-2.5 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0 min-h-[42px]"
-          >
-            <Plus className="w-4 h-4" />
-            <span>{isCreating ? 'Creating...' : 'Create link'}</span>
-          </button>
+          {expiryPreset === 'custom' && (
+            <div className="max-w-xs space-y-1.5">
+              <label htmlFor="custom-expiry" className="text-xs font-medium text-slate-700 block">
+                Exact cutoff date & time
+              </label>
+              <input
+                id="custom-expiry"
+                type="datetime-local"
+                value={customExpiry}
+                onChange={e => setCustomExpiry(e.target.value)}
+                required
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[40px]"
+              />
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-2.5">
+              <div className="flex items-center gap-2">
+                <label htmlFor="max-size" className="text-xs font-medium text-slate-700 whitespace-nowrap">
+                  Max per file
+                </label>
+                <select
+                  id="max-size"
+                  value={maxBytes}
+                  onChange={e => setMaxBytes(Number(e.target.value))}
+                  className="px-2.5 py-1.5 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[38px] tabular-nums"
+                >
+                  {SIZE_OPTIONS.map(opt => (
+                    <option key={opt.bytes} value={opt.bytes}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <label className="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={allowText}
+                  onChange={e => setAllowText(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-300 text-blue-700"
+                />
+                <span>Allow text notes</span>
+              </label>
+
+              <label className="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={blockDuplicates}
+                  onChange={e => setBlockDuplicates(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-300 text-blue-700"
+                />
+                <span>Block duplicate files</span>
+              </label>
+
+              <label className="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={requireSenderName}
+                  onChange={e => setRequireSenderName(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-300 text-blue-700"
+                />
+                <span>Prefix sender name</span>
+              </label>
+            </div>
+
+            <button
+              type="submit"
+              disabled={isCreating}
+              className="inline-flex items-center gap-1.5 px-5 py-2.5 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0 min-h-[42px]"
+            >
+              <Plus className="w-4 h-4" />
+              <span>{isCreating ? 'Creating...' : 'Create link'}</span>
+            </button>
+          </div>
         </div>
+
+        {!hasMasterKey && (
+          <p className="text-xs text-red-700 pt-1">
+            Server key missing: add <span className="font-mono">DROP_MASTER_KEY</span> in Vercel Environment Variables and redeploy so links never stop working when the server restarts.
+          </p>
+        )}
 
         {!offlineOAuthEnabled && (
           <p className="text-xs text-slate-500 pt-1">
-            Links currently inherit your active sign-in session (~1 hour). Set server OAuth credentials in Vercel to enable always-on offline links.
+            Links currently inherit your active sign-in session (~1 hour). Add <span className="font-mono">GOOGLE_CLIENT_ID</span> and <span className="font-mono">GOOGLE_CLIENT_SECRET</span> in Vercel to enable 24/7 always-on links.
           </p>
+        )}
+
+        {offlineOAuthEnabled && session && !session.refreshToken && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-amber-800">
+            <span>This session lasts ~1 hour. Reconnect once to enable 24/7 always-on links.</span>
+            <button
+              type="button"
+              onClick={() => onSignIn(true)}
+              className="px-3 py-1.5 font-medium text-amber-900 bg-amber-100 hover:bg-amber-200 rounded-md transition-colors whitespace-nowrap"
+            >
+              Enable 24/7 links
+            </button>
+          </div>
         )}
       </form>
 
@@ -480,15 +712,51 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 tabular-nums">
-                    <span>{link.revoked ? 'Revoked' : 'Active'}</span>
+                    <span>
+                      {link.revoked
+                        ? 'Revoked'
+                        : link.expiresAt && Date.now() >= link.expiresAt
+                        ? 'Expired'
+                        : 'Active'}
+                    </span>
                     <span aria-hidden="true">·</span>
                     <span>Folder: {link.folderName}</span>
                     <span aria-hidden="true">·</span>
                     <span>Max {formatBytes(link.maxBytes)}</span>
+                    {link.maxFiles && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>{link.maxFiles} max</span>
+                      </>
+                    )}
+                    {link.maxTotalBytes && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>Quota {formatBytes(link.maxTotalBytes)}</span>
+                      </>
+                    )}
+                    {link.hasPasscode && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>Passcode</span>
+                      </>
+                    )}
+                    {link.requireSenderName && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>Sender prefix</span>
+                      </>
+                    )}
+                    {link.expiresAt && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>{formatExpiryCutoff(link.expiresAt)}</span>
+                      </>
+                    )}
                     <span aria-hidden="true">·</span>
                     <span>{link.isOfflineCapable ? 'Always-on' : 'Session link'}</span>
                     <span aria-hidden="true">·</span>
-                    <span>{formatRelativeTime(link.createdAt)}</span>
+                    <span className="font-mono">{formatExactTimestamp(link.createdAt)}</span>
                   </div>
                 </div>
 

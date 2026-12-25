@@ -1,13 +1,17 @@
 import {
   checkLinkNotRevoked,
   checkRateLimit,
+  countLinkUploads,
   createDriveResumableSession,
   findBlindDuplicateByDigest,
   hasBlockedExecutableSignature,
   isAllowedCallerOrigin,
+  isCapabilityExpired,
   resolveOwnerAccessToken,
   sanitizeFilename,
+  sanitizeSenderPrefix,
   unsealCapability,
+  verifyPasscode,
   verifyPowSolution,
 } from '../../lib/dropProtocol.js';
 
@@ -18,11 +22,25 @@ export default async function handler(req: any, res: any) {
 
   try {
     const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : req.body || {};
-    const { token, fileName, fileSize, mimeType, headerHex, fastFingerprint, pow } = body;
+    const {
+      token,
+      fileName,
+      fileSize,
+      mimeType,
+      headerHex,
+      fastFingerprint,
+      pow,
+      passcode,
+      senderName,
+    } = body;
 
     const cap = unsealCapability(typeof token === 'string' ? token : '');
     if (!cap) {
       return res.status(404).json({ error: 'Invalid or expired drop link.' });
+    }
+
+    if (isCapabilityExpired(cap)) {
+      return res.status(410).json({ error: 'This drop link has passed its expiry deadline.' });
     }
 
     // Sliding-window rate limiting per link + caller IP
@@ -33,6 +51,11 @@ export default async function handler(req: any, res: any) {
       return res.status(429).json({ error: 'Too many upload requests. Please wait a minute and retry.' });
     }
 
+    // Verify optional passcode before doing Drive lookups
+    if (cap.passcodeHash && !verifyPasscode(passcode, cap.passcodeHash)) {
+      return res.status(401).json({ error: 'Incorrect passcode for this drop link.' });
+    }
+
     // Verify invisible Proof-of-Work challenge
     if (!verifyPowSolution(cap.id, pow || {})) {
       return res.status(403).json({ error: 'Security check failed. Refresh the page and try again.' });
@@ -40,7 +63,12 @@ export default async function handler(req: any, res: any) {
 
     // Validate caller Origin so Google locks direct browser PUT CORS to this origin
     const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    const hostHeader = typeof req.headers.host === 'string' ? req.headers.host : undefined;
+    const hostHeader =
+      typeof req.headers['x-forwarded-host'] === 'string'
+        ? req.headers['x-forwarded-host'].split(',')[0].trim()
+        : typeof req.headers.host === 'string'
+        ? req.headers.host
+        : undefined;
     const safeOrigin = isAllowedCallerOrigin(originHeader, hostHeader);
     if (!safeOrigin) {
       return res.status(400).json({ error: 'Unsupported browser origin for direct upload.' });
@@ -49,6 +77,11 @@ export default async function handler(req: any, res: any) {
     // Reject spoofed executable magic-byte headers
     if (hasBlockedExecutableSignature(headerHex)) {
       return res.status(400).json({ error: 'Executable binaries are not permitted through this drop link.' });
+    }
+
+    const senderPrefix = sanitizeSenderPrefix(senderName);
+    if (cap.requireSenderName && !senderPrefix) {
+      return res.status(400).json({ error: 'Please enter your name before uploading.' });
     }
 
     const size = Number(fileSize);
@@ -67,8 +100,23 @@ export default async function handler(req: any, res: any) {
       return res.status(410).json({ error: 'This drop link has been revoked by its owner.' });
     }
 
-    // Blind content-addressed deduplication (never reveals other uploaders' filenames)
-    if (typeof fastFingerprint === 'string' && fastFingerprint.length >= 16) {
+    // Enforce per-link upload count & total quota directly against Drive (zero external DB)
+    if (cap.maxFiles || cap.maxTotalBytes) {
+      const usage = await countLinkUploads(accessToken, cap.folderId, cap.id);
+      if (cap.maxFiles && usage.count >= cap.maxFiles) {
+        return res.status(410).json({
+          error: `Upload limit reached (${cap.maxFiles} ${cap.maxFiles === 1 ? 'file' : 'files'} max for this link).`,
+        });
+      }
+      if (cap.maxTotalBytes && usage.totalBytes + Math.floor(size) > cap.maxTotalBytes) {
+        return res.status(413).json({
+          error: 'This file would exceed the remaining total quota for this drop link.',
+        });
+      }
+    }
+
+    // Blind content-addressed deduplication (respects owner toggle)
+    if (cap.blockDuplicates !== false && typeof fastFingerprint === 'string' && fastFingerprint.length >= 16) {
       const dup = await findBlindDuplicateByDigest(accessToken, cap.folderId, fastFingerprint);
       if (dup.exists) {
         return res.status(200).json({
@@ -78,7 +126,8 @@ export default async function handler(req: any, res: any) {
       }
     }
 
-    const safeName = sanitizeFilename(fileName, 'uploaded_file');
+    const rawSafeName = sanitizeFilename(fileName, 'uploaded_file');
+    const finalName = senderPrefix ? sanitizeFilename(`${senderPrefix}_${rawSafeName}`, rawSafeName) : rawSafeName;
     const safeMime =
       typeof mimeType === 'string' && mimeType.length > 0 && mimeType.length < 120
         ? mimeType
@@ -87,19 +136,26 @@ export default async function handler(req: any, res: any) {
     const sessionUri = await createDriveResumableSession({
       accessToken,
       folderId: cap.folderId,
-      fileName: safeName,
+      fileName: finalName,
       mimeType: safeMime,
       fileSize: Math.floor(size),
       origin: safeOrigin,
+      linkId: cap.id,
       fastFingerprint: typeof fastFingerprint === 'string' ? fastFingerprint : undefined,
     });
 
     return res.status(200).json({
       deduplicated: false,
       sessionUri,
-      sanitizedName: safeName,
+      sanitizedName: finalName,
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err?.message || 'Failed to initialize upload session' });
+    const msg = String(err?.message || '');
+    const isAuthErr = msg.includes('expired') || msg.includes('revoked') || msg.includes('not configured');
+    return res.status(isAuthErr ? 401 : 500).json({
+      error: isAuthErr
+        ? 'Owner authorization expired. Ask the owner for a fresh link.'
+        : msg || 'Failed to initialize upload session',
+    });
   }
 }
