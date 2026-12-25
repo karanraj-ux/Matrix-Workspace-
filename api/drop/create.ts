@@ -5,7 +5,7 @@ import {
   isValidDriveId,
   sanitizeFilename,
   sealCapability,
-} from '../../lib/dropProtocol';
+} from '../../lib/dropProtocol.js';
 
 export default async function handler(req: any, res: any) {
   if (req.method !== 'POST') {

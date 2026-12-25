@@ -2,11 +2,11 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
-import dropCreateHandler from './api/drop/create';
-import dropMetaHandler from './api/drop/meta';
-import dropSessionHandler from './api/drop/session';
-import dropNoteHandler from './api/drop/note';
-import authExchangeHandler from './api/auth/exchange';
+import dropCreateHandler from './api/drop/create.js';
+import dropMetaHandler from './api/drop/meta.js';
+import dropSessionHandler from './api/drop/session.js';
+import dropNoteHandler from './api/drop/note.js';
+import authExchangeHandler from './api/auth/exchange.js';
 
 async function startServer() {
   const app = express();

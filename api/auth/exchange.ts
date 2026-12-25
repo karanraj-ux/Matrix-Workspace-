@@ -1,4 +1,4 @@
-import { isOfflineOAuthConfigured } from '../../lib/dropProtocol';
+import { isOfflineOAuthConfigured } from '../../lib/dropProtocol.js';
 
 export default async function handler(req: any, res: any) {
   if (req.method === 'GET') {
