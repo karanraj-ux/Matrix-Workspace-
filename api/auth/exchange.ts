@@ -1,4 +1,5 @@
 import {
+  checkRateLimit,
   getServerConfigStatus,
   isAllowedCallerOrigin,
   isOfflineOAuthConfigured,
@@ -28,6 +29,14 @@ export default async function handler(req: any, res: any) {
         : undefined;
     if (originHeader && !isAllowedCallerOrigin(originHeader, hostHeader)) {
       return res.status(403).json({ error: 'Forbidden origin' });
+    }
+
+    const ip = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown')
+      .split(',')[0]
+      .trim();
+    if (!checkRateLimit(`exchange:${ip}`, 12, 60_000)) {
+      res.setHeader('Retry-After', '60');
+      return res.status(429).json({ error: 'Too many sign-in attempts. Wait a minute.' });
     }
 
     const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : req.body || {};

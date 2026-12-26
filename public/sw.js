@@ -1,20 +1,74 @@
 const SHARE_CACHE = 'ds-shared-target-v1';
+const SHELL_CACHE = 'usedrive-shell-v1';
+const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/pwa-192x192.png', '/pwa-512x512.png'];
 
-self.addEventListener('install', () => {
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(SHELL_CACHE).then((cache) => cache.addAll(SHELL_ASSETS).catch(() => {}))
+  );
   self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(
+        keys
+          .filter((k) => k !== SHARE_CACHE && k !== SHELL_CACHE)
+          .map((k) => caches.delete(k))
+      )
+    ).then(() => self.clients.claim())
+  );
 });
 
 // Capture Android / OS Share Target POST (text, links, screenshots, files)
-// and hand them off cleanly to the app via Cache Storage + redirect to /?shared=1
+// and provide offline-resilient navigation + static asset caching for iOS/Android PWAs
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (url.pathname === '/share-target' && event.request.method === 'POST') {
     event.respondWith(handleShareTarget(event.request));
+    return;
   }
+
+  // Never cache API calls, OAuth, or cross-origin Drive requests
+  if (
+    event.request.method !== 'GET' ||
+    url.origin !== self.location.origin ||
+    url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/__ds_')
+  ) {
+    return;
+  }
+
+  // Navigation requests: network-first with cached shell fallback
+  if (event.request.mode === 'navigate') {
+    event.respondWith(
+      fetch(event.request)
+        .then((res) => {
+          const clone = res.clone();
+          caches.open(SHELL_CACHE).then((c) => c.put('/', clone)).catch(() => {});
+          return res;
+        })
+        .catch(() => caches.match('/'))
+    );
+    return;
+  }
+
+  // Same-origin static assets: stale-while-revalidate
+  event.respondWith(
+    caches.match(event.request).then((cached) => {
+      const network = fetch(event.request)
+        .then((res) => {
+          if (res.ok) {
+            const clone = res.clone();
+            caches.open(SHELL_CACHE).then((c) => c.put(event.request, clone)).catch(() => {});
+          }
+          return res;
+        })
+        .catch(() => cached);
+      return cached || network;
+    })
+  );
 });
 
 async function handleShareTarget(request) {

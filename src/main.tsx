@@ -10,7 +10,9 @@ createRoot(document.getElementById('root')!).render(
 );
 
 
-if ('serviceWorker' in navigator) {
+const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
+if (!isTauri && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js').then(reg => {
       console.log('SW registered:', reg);

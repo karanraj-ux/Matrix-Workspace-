@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "DriveShield",
-  "short_name": "DriveShield",
-  "description": "Instant cross-device clipboard, image sync, and fast file transfer powered by your own Google Drive.",
+  "name": "UseDrive",
+  "short_name": "UseDrive",
+  "description": "Use your Google Drive smarter: live cross-device clipboard sync, storage pooling, and encrypted Drop Links.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

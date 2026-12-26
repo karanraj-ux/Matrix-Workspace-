@@ -1,15 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { Download, X } from 'lucide-react';
+import { Download, ExternalLink, Laptop, Monitor, Smartphone, X } from 'lucide-react';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
+const RELEASES_URL = 'https://github.com/karanraj-ux/Matrix-Workspace-/releases/latest';
+
 export const PWAInstallButton: React.FC = () => {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState(false);
   const [isIOS, setIsIOS] = useState(false);
+  const [showMenu, setShowMenu] = useState(false);
   const [showIOSGuide, setShowIOSGuide] = useState(false);
 
   useEffect(() => {
@@ -38,69 +41,158 @@ export const PWAInstallButton: React.FC = () => {
     };
   }, []);
 
-  if (isInstalled) return null;
+  const handleInstallPWA = async () => {
+    if (deferredPrompt) {
+      await deferredPrompt.prompt();
+      const { outcome } = await deferredPrompt.userChoice;
+      if (outcome === 'accepted') {
+        setIsInstalled(true);
+        setDeferredPrompt(null);
+        setShowMenu(false);
+      }
+      return;
+    }
+    setShowIOSGuide(true);
+  };
 
-  if (deferredPrompt) {
-    return (
+  return (
+    <>
       <button
         type="button"
-        onClick={async () => {
-          await deferredPrompt.prompt();
-          const { outcome } = await deferredPrompt.userChoice;
-          if (outcome === 'accepted') {
-            setIsInstalled(true);
-            setDeferredPrompt(null);
-          }
+        onClick={() => {
+          setShowIOSGuide(false);
+          setShowMenu(true);
         }}
         className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-700 hover:text-blue-800 transition-colors whitespace-nowrap"
       >
         <Download className="w-3.5 h-3.5" />
-        <span>Install app</span>
+        <span>{isInstalled ? 'Desktop apps' : 'Download app'}</span>
       </button>
-    );
-  }
 
-  if (isIOS) {
-    return (
-      <>
-        <button
-          type="button"
-          onClick={() => setShowIOSGuide(true)}
-          className="text-xs font-medium text-blue-700 hover:text-blue-800 transition-colors whitespace-nowrap"
+      {showMenu && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={() => setShowMenu(false)}
         >
-          Add to Home Screen
-        </button>
-
-        {showIOSGuide && (
           <div
-            className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
-            onClick={() => setShowIOSGuide(false)}
+            className="bg-white border border-slate-200 rounded-2xl p-5 max-w-sm w-full space-y-3 text-left shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Download UseDrive"
           >
-            <div
-              className="bg-white border border-slate-200 rounded-xl p-5 max-w-xs w-full space-y-3 text-left"
-              onClick={e => e.stopPropagation()}
-            >
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-slate-900">Install DriveShield</h3>
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">Get UseDrive</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Install on your phone or dock on any edge of Windows &amp; Mac.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMenu(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-lg"
+                aria-label="Close download menu"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {!isInstalled && (
                 <button
                   type="button"
-                  onClick={() => setShowIOSGuide(false)}
-                  className="p-1 text-slate-400 hover:text-slate-700 rounded"
-                  aria-label="Close guide"
+                  onClick={() => void handleInstallPWA()}
+                  className="w-full flex items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 hover:border-blue-300 hover:bg-blue-50/50 transition-colors text-left"
                 >
-                  <X className="w-4 h-4" />
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className="w-9 h-9 rounded-lg bg-blue-50 text-blue-700 flex items-center justify-center shrink-0">
+                      <Smartphone className="w-4 h-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-900">
+                        {isIOS ? 'iPhone / iPad (PWA)' : 'Android & Browser (PWA)'}
+                      </div>
+                      <div className="text-[11px] text-slate-500 truncate">
+                        {deferredPrompt
+                          ? 'One-tap install · works offline'
+                          : isIOS
+                          ? 'Tap Share → Add to Home Screen'
+                          : 'Install from browser menu · works offline'}
+                      </div>
+                    </div>
+                  </div>
+                  <Download className="w-4 h-4 text-blue-700 shrink-0" />
                 </button>
-              </div>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Tap the <strong>Share</strong> icon in Safari, then choose{' '}
-                <strong>Add to Home Screen</strong> for one-tap access.
-              </p>
-            </div>
-          </div>
-        )}
-      </>
-    );
-  }
+              )}
 
-  return null;
+              {showIOSGuide && (
+                <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-[11px] text-slate-600 leading-relaxed">
+                  {isIOS ? (
+                    <>
+                      In Safari, tap the <strong>Share</strong> icon, then select{' '}
+                      <strong>Add to Home Screen</strong>.
+                    </>
+                  ) : (
+                    <>
+                      Open your browser menu (<strong>⋮</strong>) and tap{' '}
+                      <strong>Install app</strong> or <strong>Add to Home screen</strong>.
+                    </>
+                  )}
+                </div>
+              )}
+
+              <a
+                href={RELEASES_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full flex items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 hover:border-slate-300 hover:bg-slate-50 transition-colors"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="w-9 h-9 rounded-lg bg-slate-100 text-slate-800 flex items-center justify-center shrink-0">
+                    <Monitor className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900">
+                      Windows (.exe / .msi)
+                    </div>
+                    <div className="text-[11px] text-slate-500 truncate">
+                      Tauri v2 · Win 10/11 · 4-edge perch
+                    </div>
+                  </div>
+                </div>
+                <ExternalLink className="w-4 h-4 text-slate-400 shrink-0" />
+              </a>
+
+              <a
+                href={RELEASES_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full flex items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 hover:border-slate-300 hover:bg-slate-50 transition-colors"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="w-9 h-9 rounded-lg bg-slate-100 text-slate-800 flex items-center justify-center shrink-0">
+                    <Laptop className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900">
+                      macOS (.dmg Universal)
+                    </div>
+                    <div className="text-[11px] text-slate-500 truncate">
+                      Apple Silicon &amp; Intel · Cmd+Shift+M
+                    </div>
+                  </div>
+                </div>
+                <ExternalLink className="w-4 h-4 text-slate-400 shrink-0" />
+              </a>
+            </div>
+
+            <p className="text-[11px] text-slate-400 text-center pt-1">
+              Dark OLED &amp; Normal Glass modes included on desktop
+            </p>
+          </div>
+        </div>
+      )}
+    </>
+  );
 };

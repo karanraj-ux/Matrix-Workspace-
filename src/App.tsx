@@ -15,6 +15,8 @@ import { DropLinksView } from './views/DropLinksView';
 import { PublicDropView } from './views/PublicDropView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { StorageMeterBar } from './components/StorageMeterBar';
+import { PerchOverlay } from './components/PerchOverlay';
+import { isTauriDesktop } from './services/tauriPerch';
 
 declare global {
   interface Window {
@@ -372,7 +374,7 @@ export default function App() {
               });
               if (!exData.refreshToken) {
                 setAuthError(
-                  'Signed in, but Google did not return a 24/7 refresh token. Remove DriveShield from your Google Account Third-Party Access and sign in once more.'
+                  'Signed in, but Google did not return a 24/7 refresh token. Remove UseDrive from your Google Account Third-Party Access and sign in once more.'
                 );
               }
             } catch (err) {
@@ -446,6 +448,16 @@ export default function App() {
     );
   }
 
+  // Tauri v2 desktop wrapper: render PixelPerch-style 4-edge floating perch
+  if (isTauriDesktop()) {
+    return (
+      <PerchOverlay
+        userEmail={session?.email}
+        onOpenTab={(tab) => setActiveTab(tab)}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#F8FAFC] flex flex-col">
       {/* 3-Zone Top Bar Contract */}
@@ -458,7 +470,7 @@ export default function App() {
           }}
           className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
         >
-          DriveShield
+          UseDrive
         </button>
 
         {/* Zone 2: Minimal navigation links */}

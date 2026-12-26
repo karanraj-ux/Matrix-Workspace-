@@ -85,7 +85,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <ShieldCheck className="w-4 h-4" />
             </div>
             <div>
-              <div className="font-bold text-sm tracking-tight text-slate-900">DriveShield</div>
+              <div className="font-bold text-sm tracking-tight text-slate-900">UseDrive</div>
               <div className="text-[10px] text-slate-400 font-medium">Zero-Trust &amp; Audit Suite</div>
             </div>
           </div>

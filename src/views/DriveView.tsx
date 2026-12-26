@@ -1199,7 +1199,7 @@ export const DriveView: React.FC<DriveViewProps> = (props) => {
             <div>
               <div className="flex items-center gap-2">
                 <h1 className="text-base font-bold text-slate-900 tracking-tight">
-                  DriveShield
+                  UseDrive
                 </h1>
                 <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 uppercase tracking-wider">
                   Zero-Trust

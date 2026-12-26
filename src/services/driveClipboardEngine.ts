@@ -426,6 +426,7 @@ export class DriveClipboardEngine {
   private isLoadingArchive = false;
   private imageCache = new Map<string, Blob>();
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private consecutivePollErrors = 0;
   private writeTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private historySnapshotTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1550,16 +1551,33 @@ export class DriveClipboardEngine {
   private scheduleNextPoll(): void {
     if (this.isDestroyed || !this.accessToken) return;
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
     if (this.pollTimer) clearTimeout(this.pollTimer);
 
     const idleMs = Date.now() - this.lastActivityAt;
-    // Adaptive polling: 1.2s active -> 2.5s warm -> 6s idle
-    const interval = idleMs < 15_000 ? 1200 : idleMs < 60_000 ? 2500 : 6000;
+    // Quota-smart adaptive delta polling (changes.list startPageToken):
+    // 4s active -> 10s warm -> 30s idle -> 60s deep idle (~90% fewer API calls)
+    const baseInterval =
+      idleMs < 20_000
+        ? 4_000
+        : idleMs < 120_000
+        ? 10_000
+        : idleMs < 600_000
+        ? 30_000
+        : 60_000;
+
+    // Exponential backoff on errors / 429 rate limits (capped at 60s)
+    const interval =
+      this.consecutivePollErrors > 0
+        ? Math.min(60_000, baseInterval * Math.pow(2, Math.min(this.consecutivePollErrors, 4)))
+        : baseInterval;
 
     this.pollTimer = setTimeout(async () => {
       try {
         await this.pollChanges();
+        this.consecutivePollErrors = 0;
       } catch (err) {
+        this.consecutivePollErrors += 1;
         this.handleError(err);
       } finally {
         this.scheduleNextPoll();
