@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { LogOut, Moon, Sun, X } from 'lucide-react';
+import { Clipboard, Link2, LogOut, Moon, ShieldCheck, Sun, X } from 'lucide-react';
 import firebaseConfig from '../firebase-applet-config.json';
 import {
   DriveClipboardEngine,
@@ -478,86 +478,180 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] flex flex-col transition-colors duration-200">
-      {/* Frosted glass SaaS top bar */}
-      <header className="sticky top-0 z-30 bg-white/85 backdrop-blur-xl border-b border-slate-200/80 px-4 sm:px-6 h-15 flex items-center justify-between gap-4">
-        {/* Zone 1: Brand mark + wordmark */}
-        <button
-          onClick={() => {
-            setActiveTab('clipboard');
-            navigate('/');
-          }}
-          className="inline-flex items-center gap-2.5 text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
-        >
-          <span className="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-600 to-indigo-600 text-white text-xs font-bold flex items-center justify-center shadow-sm">
-            U
-          </span>
-          <span>UseDrive</span>
-        </button>
-
-        {/* Zone 2: Pill navigation */}
-        <nav className="flex items-center gap-1 p-1 rounded-xl bg-slate-100/90 border border-slate-200/70 text-xs sm:text-sm font-medium">
+    <div className="min-h-screen usedrive-canvas flex transition-colors duration-200">
+      {/* Stitch 240px Workstation Sidebar (Desktop) */}
+      <aside className="hidden lg:flex lg:w-[240px] lg:shrink-0 lg:flex-col lg:justify-between usedrive-rail border-r sticky top-0 h-screen p-4">
+        <div className="space-y-6">
+          {/* Brand */}
           <button
-            onClick={() => setActiveTab('clipboard')}
-            className={`px-3.5 py-1.5 rounded-lg transition-all whitespace-nowrap shrink-0 ${
-              activeTab === 'clipboard'
-                ? 'bg-white text-slate-900 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
+            onClick={() => {
+              setActiveTab('clipboard');
+              navigate('/');
+            }}
+            className="w-full flex items-center gap-2.5 px-2 py-1 text-left rounded-lg"
           >
-            Clipboard
+            <span className="w-8 h-8 rounded-[10px] bg-[#0037B0] text-white font-display font-bold text-sm flex items-center justify-center shrink-0">
+              U
+            </span>
+            <div className="min-w-0">
+              <div className="font-display font-bold text-[15px] leading-tight text-slate-900">
+                UseDrive
+              </div>
+              <div className="text-[11px] text-slate-500 truncate">
+                Drive command center
+              </div>
+            </div>
           </button>
-          <button
-            onClick={() => setActiveTab('drops')}
-            className={`px-3.5 py-1.5 rounded-lg transition-all whitespace-nowrap shrink-0 ${
-              activeTab === 'drops'
-                ? 'bg-white text-slate-900 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Drop Links
-          </button>
-        </nav>
 
-        {/* Zone 3: Quick Download + Dark OLED toggle + Auth */}
-        <div className="flex items-center gap-2 shrink-0">
-          <div className="hidden md:flex items-center pr-1">
-            <PWAInstallButton />
+          {/* Navigation */}
+          <nav className="space-y-1" aria-label="Workspace navigation">
+            <div className="px-2.5 pb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+              Workspace
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab('clipboard')}
+              className={`w-full h-10 px-3 rounded-[8px] flex items-center gap-2.5 text-[13px] font-semibold transition-colors ${
+                activeTab === 'clipboard'
+                  ? 'bg-[#0037B0] text-white'
+                  : 'text-slate-700 hover:bg-white/70'
+              }`}
+            >
+              <Clipboard className="w-4 h-4 shrink-0" />
+              <span>Live Clipboard</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('drops')}
+              className={`w-full h-10 px-3 rounded-[8px] flex items-center gap-2.5 text-[13px] font-semibold transition-colors ${
+                activeTab === 'drops'
+                  ? 'bg-[#0037B0] text-white'
+                  : 'text-slate-700 hover:bg-white/70'
+              }`}
+            >
+              <Link2 className="w-4 h-4 shrink-0" />
+              <span>Drop Links</span>
+            </button>
+          </nav>
+
+          {/* Protection Status Card */}
+          <div className="rounded-[10px] border border-slate-200 bg-white p-3.5 space-y-2">
+            <div className="flex items-center gap-2">
+              <span className="w-2 h-2 rounded-full bg-[#006C4A]" />
+              <span className="text-[12px] font-bold text-slate-900">
+                {session ? 'Protected' : 'Local Ready'}
+              </span>
+            </div>
+            <p className="text-[11px] leading-relaxed text-slate-500">
+              {session
+                ? `${clipboardSnap.status.activeDevices || 1} device(s) synced directly to your own Google Drive.`
+                : 'Sign in with Google to sync clipboard and encrypted Drop Links across devices.'}
+            </p>
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#006C4A]">
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+              <span>Zero middle server</span>
+            </div>
           </div>
-          <button
-            type="button"
-            onClick={() => setOledTheme((v) => !v)}
-            title={oledTheme ? 'Switch to Normal Light Glass' : 'Switch to Dark OLED'}
-            aria-label={oledTheme ? 'Switch to Normal Light Glass' : 'Switch to Dark OLED'}
-            className="w-9 h-9 rounded-lg border border-slate-200 bg-white/80 hover:bg-slate-100 text-slate-700 flex items-center justify-center transition-colors shrink-0"
-          >
-            {oledTheme ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-          </button>
-          {session ? (
-            <button
-              onClick={handleSignOut}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 min-h-[36px]"
-              title={`Signed in as ${session.email} — click to sign out`}
-            >
-              <span className="hidden sm:inline truncate max-w-[140px]">{session.email}</span>
-              <LogOut className="w-3.5 h-3.5 shrink-0" />
-            </button>
-          ) : (
-            <button
-              onClick={() => handleSignIn(offlineOAuthEnabled)}
-              disabled={isSigningIn}
-              className="px-3.5 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0 min-h-[36px] shadow-sm"
-            >
-              {isSigningIn ? 'Connecting...' : 'Sign in'}
-            </button>
-          )}
         </div>
-      </header>
 
-      <StorageMeterBar
-        accessToken={session?.accessToken || null}
-        refreshKey={storageRefreshKey}
-      />
+        {/* Bottom Controls: Theme + Downloads */}
+        <div className="space-y-2.5 pt-4 border-t border-slate-200">
+          <div className="grid grid-cols-2 gap-1 p-1 rounded-[8px] bg-white border border-slate-200">
+            <button
+              type="button"
+              onClick={() => setOledTheme(false)}
+              className={`h-8 rounded-[6px] text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors ${
+                !oledTheme ? 'bg-[#0037B0] text-white' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Sun className="w-3.5 h-3.5" />
+              <span>Paper</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setOledTheme(true)}
+              className={`h-8 rounded-[6px] text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors ${
+                oledTheme ? 'bg-[#1D4ED8] text-white' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Moon className="w-3.5 h-3.5" />
+              <span>OLED</span>
+            </button>
+          </div>
+          <div className="px-2 py-1 flex items-center justify-between">
+            <PWAInstallButton />
+            <span className="tabular-mono text-[10px] text-slate-400">v0.1.1</span>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Column */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* 56px Sticky Command Bar */}
+        <header className="sticky top-0 z-30 usedrive-topbar border-b px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            {/* Mobile Brand */}
+            <button
+              onClick={() => {
+                setActiveTab('clipboard');
+                navigate('/');
+              }}
+              className="lg:hidden inline-flex items-center gap-2 shrink-0"
+            >
+              <span className="w-7 h-7 rounded-[8px] bg-[#0037B0] text-white font-display font-bold text-xs flex items-center justify-center">
+                U
+              </span>
+              <span className="font-display font-bold text-[15px] text-slate-900">
+                UseDrive
+              </span>
+            </button>
+            <h1 className="hidden lg:block font-display text-[17px] font-semibold text-slate-900 truncate">
+              {activeTab === 'clipboard' ? 'Live Clipboard' : 'Drop Links'}
+            </h1>
+            <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-[#D1FAE5] text-[#064E3B]">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#006C4A]" />
+              {session ? 'Drive Connected' : 'Ready'}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="lg:hidden">
+              <PWAInstallButton />
+            </div>
+            <button
+              type="button"
+              onClick={() => setOledTheme((v) => !v)}
+              title={oledTheme ? 'Switch to Paper Light' : 'Switch to Dark OLED'}
+              aria-label={oledTheme ? 'Switch to Paper Light' : 'Switch to Dark OLED'}
+              className="w-9 h-9 rounded-[8px] border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 flex items-center justify-center transition-colors shrink-0 lg:hidden"
+            >
+              {oledTheme ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+            {session ? (
+              <button
+                onClick={handleSignOut}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-[8px] transition-colors whitespace-nowrap shrink-0 min-h-[36px]"
+                title={`Signed in as ${session.email} — click to sign out`}
+              >
+                <span className="hidden sm:inline truncate max-w-[160px]">{session.email}</span>
+                <LogOut className="w-3.5 h-3.5 shrink-0" />
+              </button>
+            ) : (
+              <button
+                onClick={() => handleSignIn(offlineOAuthEnabled)}
+                disabled={isSigningIn}
+                className="px-4 py-2 text-xs font-bold text-white bg-[#0037B0] hover:bg-[#1D4ED8] disabled:opacity-50 rounded-[8px] transition-colors whitespace-nowrap shrink-0 min-h-[36px]"
+              >
+                {isSigningIn ? 'Connecting...' : 'Sign in with Google'}
+              </button>
+            )}
+          </div>
+        </header>
+
+        <StorageMeterBar
+          accessToken={session?.accessToken || null}
+          refreshKey={storageRefreshKey}
+        />
 
       {authError && (
         <div className="bg-amber-50 border-b border-amber-200 px-4 sm:px-6 py-2.5 flex items-center justify-between gap-3 text-xs text-amber-900">
@@ -653,19 +747,47 @@ export default function App() {
         )}
       </main>
 
-      <footer className="border-t border-slate-200 bg-white px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-        <span>Data stays in your own Google Drive</span>
-        <div className="flex items-center gap-3">
-          <PWAInstallButton />
-          <a href="/privacy" target="_blank" rel="noopener noreferrer" className="hover:text-slate-800 transition-colors">
-            Privacy Policy
-          </a>
-          <span aria-hidden="true">·</span>
-          <a href="/terms" target="_blank" rel="noopener noreferrer" className="hover:text-slate-800 transition-colors">
-            Terms of Service
-          </a>
-        </div>
-      </footer>
+        <footer className="border-t border-slate-200 bg-white px-4 sm:px-6 py-4 pb-20 lg:pb-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+          <span>Data stays in your own Google Drive</span>
+          <div className="flex items-center gap-3">
+            <a href="/privacy" target="_blank" rel="noopener noreferrer" className="hover:text-slate-800 transition-colors">
+              Privacy Policy
+            </a>
+            <span aria-hidden="true">·</span>
+            <a href="/terms" target="_blank" rel="noopener noreferrer" className="hover:text-slate-800 transition-colors">
+              Terms of Service
+            </a>
+          </div>
+        </footer>
+      </div>
+
+      {/* Mobile PWA Bottom Navigation Bar */}
+      <nav
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-16 usedrive-topbar border-t flex items-center justify-around px-4"
+        style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
+        aria-label="Mobile navigation"
+      >
+        <button
+          type="button"
+          onClick={() => setActiveTab('clipboard')}
+          className={`flex flex-col items-center justify-center gap-1 px-4 py-1.5 rounded-xl text-[11px] font-semibold transition-colors ${
+            activeTab === 'clipboard' ? 'text-[#0037B0]' : 'text-slate-500'
+          }`}
+        >
+          <Clipboard className="w-5 h-5" />
+          <span>Clipboard</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('drops')}
+          className={`flex flex-col items-center justify-center gap-1 px-4 py-1.5 rounded-xl text-[11px] font-semibold transition-colors ${
+            activeTab === 'drops' ? 'text-[#0037B0]' : 'text-slate-500'
+          }`}
+        >
+          <Link2 className="w-5 h-5" />
+          <span>Drop Links</span>
+        </button>
+      </nav>
     </div>
   );
 }
