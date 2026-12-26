@@ -1,5 +1,5 @@
 const SHARE_CACHE = 'ds-shared-target-v1';
-const SHELL_CACHE = 'usedrive-shell-v1';
+const SHELL_CACHE = 'usedrive-shell-v2';
 const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/pwa-192x192.png', '/pwa-512x512.png'];
 
 self.addEventListener('install', (event) => {

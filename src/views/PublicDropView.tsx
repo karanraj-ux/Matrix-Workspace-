@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { apiUrl } from '../services/apiBase';
 import {
   CheckCircle2,
   FileUp,
@@ -93,7 +94,7 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const fetchMeta = async (): Promise<PublicDropMeta | null> => {
-    const res = await fetch('/api/drop/meta', {
+    const res = await fetch(apiUrl('/api/drop/meta'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token }),
@@ -293,7 +294,7 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
         // Request a new single-use Origin-bound resumable upload session
         setUpload(prev => ({ ...prev, status: 'requesting_session' }));
         try {
-          const res = await fetch('/api/drop/session', {
+          const res = await fetch(apiUrl('/api/drop/session'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -500,7 +501,7 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
         });
       });
 
-      const res = await fetch('/api/drop/note', {
+      const res = await fetch(apiUrl('/api/drop/note'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

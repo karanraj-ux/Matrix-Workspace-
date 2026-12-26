@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Clipboard, Link2, LogOut, Moon, ShieldCheck, Sun, X } from 'lucide-react';
+import { Clipboard, Link2, LogOut, Minimize2, Moon, Pin, ShieldCheck, Sun, X } from 'lucide-react';
 import firebaseConfig from '../firebase-applet-config.json';
 import {
   DriveClipboardEngine,
@@ -15,8 +15,14 @@ import { DropLinksView } from './views/DropLinksView';
 import { PublicDropView } from './views/PublicDropView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { StorageMeterBar } from './components/StorageMeterBar';
-import { PerchOverlay } from './components/PerchOverlay';
-import { isTauriDesktop } from './services/tauriPerch';
+import {
+  getPerchState,
+  isTauriDesktop,
+  setPerchEdge,
+  setPerchExpanded,
+  type PerchEdge,
+} from './services/tauriPerch';
+import { apiUrl } from './services/apiBase';
 
 declare global {
   interface Window {
@@ -90,6 +96,45 @@ export default function App() {
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [offlineOAuthEnabled, setOfflineOAuthEnabled] = useState(false);
   const [hasMasterKey, setHasMasterKey] = useState<boolean>(true);
+  const inTauri = isTauriDesktop();
+  const [perchEdge, setLocalPerchEdge] = useState<PerchEdge>('top');
+  const [perchExpanded, setLocalPerchExpanded] = useState<boolean>(false);
+  const [perchPinned, setPerchPinned] = useState<boolean>(false);
+  const collapseTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!inTauri) return;
+    getPerchState()
+      .then((s) => {
+        if (s) {
+          setLocalPerchEdge(s.edge);
+          setLocalPerchExpanded(s.expanded);
+        }
+      })
+      .catch(() => {});
+  }, [inTauri]);
+
+  const setExpandedBoth = useCallback(async (next: boolean) => {
+    if (collapseTimerRef.current) {
+      window.clearTimeout(collapseTimerRef.current);
+      collapseTimerRef.current = null;
+    }
+    setLocalPerchExpanded(next);
+    await setPerchExpanded(next).catch(() => {});
+  }, []);
+
+  const handleEdgeSwitch = useCallback(async (edge: PerchEdge) => {
+    setLocalPerchEdge(edge);
+    await setPerchEdge(edge).catch(() => {});
+  }, []);
+
+  const scheduleAutoCollapse = useCallback(() => {
+    if (!inTauri || perchPinned || !perchExpanded) return;
+    if (collapseTimerRef.current) window.clearTimeout(collapseTimerRef.current);
+    collapseTimerRef.current = window.setTimeout(() => {
+      void setExpandedBoth(false);
+    }, 650);
+  }, [inTauri, perchPinned, perchExpanded, setExpandedBoth]);
   const [oledTheme, setOledTheme] = useState<boolean>(() => {
     try {
       const saved = window.localStorage.getItem('usedrive_theme');
@@ -133,7 +178,7 @@ export default function App() {
 
   // Check if backend has offline OAuth + persistent signing key configured
   useEffect(() => {
-    const p = fetch('/api/auth/exchange')
+    const p = fetch(apiUrl('/api/auth/exchange'))
       .then(r => (r.ok ? r.json() : null))
       .then(data => {
         const offline = Boolean(data?.offlineEnabled);
@@ -197,7 +242,7 @@ export default function App() {
     let cancelled = false;
     const timer = setTimeout(async () => {
       try {
-        const res = await fetch('/api/auth/refresh', {
+        const res = await fetch(apiUrl('/api/auth/refresh'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ refreshToken: session.refreshToken }),
@@ -375,7 +420,7 @@ export default function App() {
               return;
             }
             try {
-              const exRes = await fetch('/api/auth/exchange', {
+              const exRes = await fetch(apiUrl('/api/auth/exchange'), {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ code: resp.code }),
@@ -467,18 +512,62 @@ export default function App() {
     );
   }
 
-  // Tauri v2 desktop wrapper: render PixelPerch-style 4-edge floating perch
-  if (isTauriDesktop()) {
+  // Tauri v2 collapsed edge pill: hover OR click smoothly opens the real live UseDrive app
+  if (inTauri && !perchExpanded) {
+    const isVertical = perchEdge === 'left' || perchEdge === 'right';
     return (
-      <PerchOverlay
-        userEmail={session?.email}
-        onOpenTab={(tab) => setActiveTab(tab)}
-      />
+      <div
+        className="w-screen h-screen flex items-center justify-center bg-transparent select-none overflow-hidden"
+        onMouseEnter={() => void setExpandedBoth(true)}
+      >
+        <button
+          type="button"
+          onClick={() => void setExpandedBoth(true)}
+          aria-label="Open UseDrive Perch"
+          className={`backdrop-blur-2xl rounded-full border transition-all duration-150 flex items-center justify-between ${
+            oledTheme
+              ? 'bg-[#0d0f0d]/92 text-[#e3e2e0] border-white/15 shadow-[0_10px_30px_rgba(0,0,0,0.65)]'
+              : 'bg-white/90 text-slate-900 border-slate-900/12 shadow-[0_10px_28px_rgba(15,23,42,0.18)]'
+          } ${
+            isVertical
+              ? 'w-[38px] h-[204px] flex-col py-3 px-1'
+              : 'w-[236px] h-[36px] px-3'
+          }`}
+        >
+          <span className="w-5 h-5 rounded-full bg-[#0037B0] text-white text-[10px] font-bold flex items-center justify-center shrink-0">
+            U
+          </span>
+          {!isVertical && (
+            <span className="font-display font-bold text-[12px] tracking-tight truncate">
+              UseDrive
+            </span>
+          )}
+          <span className="flex items-center gap-1.5">
+            <span className="w-2 h-2 rounded-full bg-emerald-400" />
+            {!isVertical && (
+              <span className="text-[10px] opacity-75">
+                {session ? 'Synced' : 'Hover'}
+              </span>
+            )}
+          </span>
+        </button>
+      </div>
     );
   }
 
   return (
-    <div className="min-h-screen usedrive-canvas flex transition-colors duration-200">
+    <div
+      className={`${inTauri ? 'h-screen rounded-2xl border overflow-hidden shadow-2xl' : 'min-h-screen'} usedrive-canvas flex transition-colors duration-200 ${
+        oledTheme ? 'border-white/12' : 'border-slate-300'
+      }`}
+      onMouseEnter={() => {
+        if (collapseTimerRef.current) {
+          window.clearTimeout(collapseTimerRef.current);
+          collapseTimerRef.current = null;
+        }
+      }}
+      onMouseLeave={scheduleAutoCollapse}
+    >
       {/* Stitch 240px Workstation Sidebar (Desktop) */}
       <aside className="hidden lg:flex lg:w-[240px] lg:shrink-0 lg:flex-col lg:justify-between usedrive-rail border-r sticky top-0 h-screen p-4">
         <div className="space-y-6">
@@ -580,7 +669,7 @@ export default function App() {
           </div>
           <div className="px-2 py-1 flex items-center justify-between">
             <PWAInstallButton />
-            <span className="tabular-mono text-[10px] text-slate-400">v0.1.1</span>
+            <span className="tabular-mono text-[10px] text-slate-400">v0.2.0</span>
           </div>
         </div>
       </aside>
@@ -615,6 +704,44 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {inTauri && (
+              <div className="hidden sm:flex items-center gap-1 mr-1">
+                {(['top', 'right', 'bottom', 'left'] as const).map((edge) => (
+                  <button
+                    key={edge}
+                    type="button"
+                    onClick={() => void handleEdgeSwitch(edge)}
+                    className={`px-2 py-1 rounded-[6px] text-[10px] font-semibold capitalize transition-colors ${
+                      perchEdge === edge
+                        ? 'bg-[#0037B0] text-white'
+                        : 'text-slate-500 hover:bg-slate-100'
+                    }`}
+                  >
+                    {edge}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setPerchPinned((p) => !p)}
+                  title={perchPinned ? 'Unpin (auto-collapse on mouse leave)' : 'Pin open'}
+                  className={`w-8 h-8 rounded-[8px] border flex items-center justify-center transition-colors ${
+                    perchPinned
+                      ? 'bg-[#0037B0] text-white border-[#0037B0]'
+                      : 'border-slate-200 text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  <Pin className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void setExpandedBoth(false)}
+                  title="Collapse to edge pill"
+                  className="w-8 h-8 rounded-[8px] border border-slate-200 text-slate-600 hover:bg-slate-100 flex items-center justify-center transition-colors"
+                >
+                  <Minimize2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
             <div className="lg:hidden">
               <PWAInstallButton />
             </div>

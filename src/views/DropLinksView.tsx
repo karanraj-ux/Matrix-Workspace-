@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
+import { apiUrl } from '../services/apiBase';
 import { Bell, Check, Copy, Download, ExternalLink, FolderPlus, Plus, QrCode, ShieldOff, Trash2, X } from 'lucide-react';
 import type {
   DeviceDropFileItem,
@@ -399,7 +400,7 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
         throw new Error('Enter at least one valid extension (for example: .pdf, .mp4, .zip).');
       }
 
-      const res = await fetch('/api/drop/create', {
+      const res = await fetch(apiUrl('/api/drop/create'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
