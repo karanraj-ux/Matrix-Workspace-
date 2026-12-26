@@ -47,3 +47,17 @@ export async function updatePerchPrefs(prefs: {
   if (!invoke) return null;
   return invoke<PerchState>('update_perch_prefs', prefs);
 }
+
+export async function openExternalUrl(url: string): Promise<boolean> {
+  const invoke = getInvoke();
+  if (!invoke) {
+    window.open(url, '_blank', 'noopener,noreferrer');
+    return true;
+  }
+  try {
+    await invoke('open_external_url', { url });
+    return true;
+  } catch {
+    return false;
+  }
+}

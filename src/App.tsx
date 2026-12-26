@@ -18,6 +18,7 @@ import { StorageMeterBar } from './components/StorageMeterBar';
 import {
   getPerchState,
   isTauriDesktop,
+  openExternalUrl,
   setPerchEdge,
   setPerchExpanded,
   type PerchEdge,
@@ -104,6 +105,7 @@ export default function App() {
 
   useEffect(() => {
     if (!inTauri) return;
+    document.documentElement.classList.add('tauri-window');
     getPerchState()
       .then((s) => {
         if (s) {
@@ -112,6 +114,9 @@ export default function App() {
         }
       })
       .catch(() => {});
+    return () => {
+      document.documentElement.classList.remove('tauri-window');
+    };
   }, [inTauri]);
 
   const setExpandedBoth = useCallback(async (next: boolean) => {
@@ -386,6 +391,15 @@ export default function App() {
   const handleSignIn = useCallback(
     async (preferOffline = false) => {
       setAuthError(null);
+      if (isTauriDesktop()) {
+        // Google OAuth blocks embedded WebView popups on tauri://localhost.
+        // Open the verified production web app in the user's system browser.
+        setAuthError(
+          'Google blocks sign-in popups inside desktop WebViews. Opening UseDrive in your browser (https://matrix-workspace.vercel.app) for secure sign-in — keep it signed in for instant sync.'
+        );
+        await openExternalUrl('https://matrix-workspace.vercel.app');
+        return;
+      }
       if (!window.google?.accounts?.oauth2) {
         setAuthError('Google Sign-In is still loading. Please try again in a moment.');
         return;

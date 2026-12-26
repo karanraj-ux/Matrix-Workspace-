@@ -72,92 +72,136 @@
   }
 }
 
-/* Dark OLED Stitch DESIGN.md tokens */
+/* True OLED Black & PixelPerch Translucent Glass Palette */
 html.theme-oled,
 html.theme-oled body {
-  background-color: #121412;
-  color: #e3e2e0;
+  background-color: #000000;
+  color: #f5f5f7;
   color-scheme: dark;
 }
 
+html.tauri-window,
+html.tauri-window body {
+  background-color: transparent !important;
+}
+
 html.theme-oled .usedrive-canvas {
-  background-color: #121412;
+  background-color: #000000;
+}
+
+html.tauri-window.theme-oled .usedrive-canvas {
+  background-color: rgba(8, 8, 10, 0.80);
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+}
+
+html.tauri-window:not(.theme-oled) .usedrive-canvas {
+  background-color: rgba(250, 249, 246, 0.84);
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
 }
 
 html.theme-oled .usedrive-rail {
-  background-color: #0d0f0d;
-  border-color: rgba(255, 255, 255, 0.09);
+  background-color: rgba(10, 10, 12, 0.88);
+  border-color: rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(24px) saturate(160%);
 }
 
 html.theme-oled .usedrive-topbar {
-  background-color: rgba(18, 20, 18, 0.88);
-  border-color: rgba(255, 255, 255, 0.09);
+  background-color: rgba(8, 8, 10, 0.78);
+  border-color: rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(24px) saturate(160%);
 }
 
 html.theme-oled .bg-\[\#F8FAFC\],
 html.theme-oled .bg-\[\#FAF9F6\] {
-  background-color: #121412 !important;
+  background-color: #000000 !important;
 }
 
 html.theme-oled footer {
-  background-color: #0d0f0d !important;
-  border-color: rgba(255, 255, 255, 0.09) !important;
-  color: #a1a39e !important;
+  background-color: rgba(8, 8, 10, 0.85) !important;
+  border-color: rgba(255, 255, 255, 0.08) !important;
+  color: #98989d !important;
 }
 
 html.theme-oled .bg-white,
 html.theme-oled [class*="bg-white/"] {
-  background-color: #1a1c1a !important;
+  background-color: rgba(18, 18, 22, 0.82) !important;
 }
 
 html.theme-oled [class*="bg-slate-50"],
 html.theme-oled [class*="bg-slate-100"],
 html.theme-oled [class*="bg-slate-200"] {
-  background-color: #1f201e !important;
+  background-color: rgba(28, 28, 32, 0.76) !important;
 }
 
 html.theme-oled [class*="bg-slate-50"]:hover,
 html.theme-oled [class*="bg-slate-100"]:hover,
 html.theme-oled [class*="bg-slate-200"]:hover {
-  background-color: #292a29 !important;
+  background-color: rgba(42, 42, 48, 0.86) !important;
 }
 
 html.theme-oled [class*="border-slate-"] {
-  border-color: rgba(255, 255, 255, 0.1) !important;
+  border-color: rgba(255, 255, 255, 0.08) !important;
 }
 
 html.theme-oled .text-slate-900,
 html.theme-oled .text-slate-800 {
-  color: #e3e2e0 !important;
+  color: #f5f5f7 !important;
 }
 
 html.theme-oled .text-slate-700,
 html.theme-oled .text-slate-600 {
-  color: #c4c5d7 !important;
+  color: #c7c7cc !important;
 }
 
 html.theme-oled .text-slate-500,
 html.theme-oled .text-slate-400 {
-  color: #8e90a0 !important;
+  color: #98989d !important;
 }
 
-html.theme-oled .text-blue-700 {
-  color: #b7c4ff !important;
+html.theme-oled .text-blue-700,
+html.theme-oled .text-\[\#0037B0\] {
+  color: #5ca0ff !important;
 }
 
-html.theme-oled .bg-blue-700 {
-  background-color: #1d4ed8 !important;
+html.theme-oled .bg-blue-700,
+html.theme-oled .bg-\[\#0037B0\] {
+  background-color: #2f7cf6 !important;
+}
+
+html.theme-oled .bg-blue-700:hover,
+html.theme-oled .bg-\[\#0037B0\]:hover {
+  background-color: #468eff !important;
 }
 
 html.theme-oled .bg-blue-700:disabled {
-  background-color: rgba(29, 78, 216, 0.35) !important;
-  color: rgba(255, 255, 255, 0.65) !important;
+  background-color: rgba(47, 124, 246, 0.28) !important;
+  color: rgba(255, 255, 255, 0.55) !important;
+}
+
+html.theme-oled .bg-\[\#D1FAE5\] {
+  background-color: rgba(48, 209, 88, 0.14) !important;
+}
+
+html.theme-oled .text-\[\#064E3B\],
+html.theme-oled .text-\[\#006C4A\] {
+  color: #30d158 !important;
+}
+
+html.theme-oled .bg-\[\#006C4A\] {
+  background-color: #30d158 !important;
 }
 
 html.theme-oled input,
 html.theme-oled textarea,
 html.theme-oled select {
-  background-color: #1f201e !important;
-  color: #e3e2e0 !important;
-  border-color: rgba(255, 255, 255, 0.12) !important;
+  background-color: rgba(22, 22, 26, 0.85) !important;
+  color: #f5f5f7 !important;
+  border-color: rgba(255, 255, 255, 0.1) !important;
+}
+
+html.theme-oled input::placeholder,
+html.theme-oled textarea::placeholder {
+  color: #6e6e73 !important;
 }
