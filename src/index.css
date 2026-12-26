@@ -44,3 +44,72 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* Dark OLED SaaS theme mode */
+html.theme-oled,
+html.theme-oled body {
+  background-color: #09090b;
+  color: #f4f4f5;
+  color-scheme: dark;
+}
+
+html.theme-oled .bg-\[\#F8FAFC\] {
+  background-color: #09090b !important;
+}
+
+html.theme-oled header {
+  background-color: rgba(9, 9, 11, 0.86) !important;
+  border-color: rgba(255, 255, 255, 0.1) !important;
+}
+
+html.theme-oled footer {
+  background-color: #09090b !important;
+  border-color: rgba(255, 255, 255, 0.1) !important;
+  color: #a1a1aa !important;
+}
+
+html.theme-oled .bg-white,
+html.theme-oled .bg-white\/80,
+html.theme-oled .bg-white\/85 {
+  background-color: #111114 !important;
+}
+
+html.theme-oled .bg-slate-50,
+html.theme-oled .bg-slate-100,
+html.theme-oled .bg-slate-100\/90 {
+  background-color: #18181b !important;
+}
+
+html.theme-oled .border-slate-200,
+html.theme-oled .border-slate-200\/70,
+html.theme-oled .border-slate-200\/80,
+html.theme-oled .border-slate-300 {
+  border-color: rgba(255, 255, 255, 0.1) !important;
+}
+
+html.theme-oled .text-slate-900,
+html.theme-oled .text-slate-800 {
+  color: #f4f4f5 !important;
+}
+
+html.theme-oled .text-slate-700,
+html.theme-oled .text-slate-600 {
+  color: #d4d4d8 !important;
+}
+
+html.theme-oled .text-slate-500,
+html.theme-oled .text-slate-400 {
+  color: #a1a1aa !important;
+}
+
+html.theme-oled .text-blue-700 {
+  color: #60a5fa !important;
+}
+
+html.theme-oled input,
+html.theme-oled textarea,
+html.theme-oled select {
+  background-color: #18181b !important;
+  color: #f4f4f5 !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+}
