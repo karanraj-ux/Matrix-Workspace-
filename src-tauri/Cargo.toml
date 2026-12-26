@@ -1,6 +1,6 @@
 [package]
 name = "matrix-workspace"
-version = "0.1.0"
+version = "0.1.2"
 description = "UseDrive — Edge-docked Google Drive & multi-cloud companion (Windows, macOS)"
 authors = ["UseDrive"]
 edition = "2021"
