@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
-import { Check, Copy, ExternalLink, FolderPlus, Plus, QrCode, ShieldOff, Trash2, X } from 'lucide-react';
+import { Bell, Check, Copy, Download, ExternalLink, FolderPlus, Plus, QrCode, ShieldOff, Trash2, X } from 'lucide-react';
 import type {
   DeviceDropFileItem,
   DriveFolderOption,
@@ -33,7 +33,10 @@ interface DropLinksViewProps {
     mimeType: string;
     folderId: string;
     autoDeleteAfterDownload?: boolean;
+    maxDownloads?: number | null;
+    expiresAt?: number | null;
   }) => void;
+  onRecordDeviceFileDownload: (id: string) => { nextCount: number; shouldBurn: boolean };
   onDeleteDeviceFile: (id: string) => void;
   onSyncNow: () => void;
   onlineDevices: OnlineDeviceInfo[];
@@ -74,6 +77,74 @@ const TOTAL_QUOTA_OPTIONS = [
   { label: '50 GB total', value: String(50 * 1024 * 1024 * 1024) },
 ];
 
+const AUTO_TRASH_OPTIONS = [
+  { label: 'Keep files', value: '' },
+  { label: '24 hours', value: '24' },
+  { label: '3 days', value: '72' },
+  { label: '7 days', value: '168' },
+  { label: '30 days', value: '720' },
+];
+
+const FILE_TYPE_PRESETS: Array<{ id: FileTypePreset; label: string; exts: string[] }> = [
+  { id: 'any', label: 'Any file', exts: [] },
+  { id: 'images', label: 'Images (JPG, PNG, WEBP, GIF, HEIC)', exts: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic'] },
+  { id: 'videos', label: 'Videos (MP4, MOV, MKV, WEBM)', exts: ['mp4', 'mov', 'mkv', 'webm', 'avi'] },
+  { id: 'documents', label: 'Documents (PDF, DOC, DOCX, TXT, CSV, XLSX)', exts: ['pdf', 'doc', 'docx', 'txt', 'csv', 'xls', 'xlsx', 'ppt', 'pptx'] },
+  { id: 'archives', label: 'Archives (ZIP, RAR, 7Z, TAR, GZ)', exts: ['zip', 'rar', '7z', 'tar', 'gz'] },
+  { id: 'custom', label: 'Custom extensions', exts: [] },
+];
+
+type FileTypePreset = 'any' | 'images' | 'videos' | 'documents' | 'archives' | 'custom';
+
+const ALERTS_ENABLED_KEY = 'ds_drop_alerts_v1';
+const ALERTS_SOUND_KEY = 'ds_drop_sound_v1';
+
+function normalizeExtensionsInput(raw: string): string[] {
+  const seen = new Set<string>();
+  for (const part of raw.split(/[\s,;]+/)) {
+    const cleaned = part.trim().toLowerCase().replace(/^\.+/, '');
+    if (/^[a-z0-9]{1,10}$/.test(cleaned)) {
+      seen.add(cleaned);
+    }
+    if (seen.size >= 20) break;
+  }
+  return Array.from(seen);
+}
+
+function playGentleChime(): void {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const playNote = (freq: number, startOffset: number, duration: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + startOffset);
+      gain.gain.setValueAtTime(0.0001, now + startOffset);
+      gain.gain.exponentialRampToValueAtTime(0.07, now + startOffset + 0.03);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + startOffset);
+      osc.stop(now + startOffset + duration + 0.02);
+    };
+    playNote(523.25, 0, 0.24);
+    playNote(659.25, 0.14, 0.34);
+    setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 800);
+  } catch {
+    // Browser autoplay policies may block audio until user interacts
+  }
+}
+
+function formatTrashDuration(hours: number): string {
+  if (hours % 24 === 0) return `${hours / 24}d`;
+  return `${hours}h`;
+}
+
 type ExpiryPreset = 'never' | '1h' | '12h' | 'tonight' | '24h' | '7d' | 'custom';
 
 function computeExpiryTimestamp(preset: ExpiryPreset, customLocalValue: string): number | null {
@@ -105,6 +176,7 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
   deviceFiles,
   currentDeviceId,
   onAddDeviceFile,
+  onRecordDeviceFileDownload,
   onDeleteDeviceFile,
   onSyncNow,
   onlineDevices,
@@ -142,10 +214,36 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
   const [maxTotalBytes, setMaxTotalBytes] = useState('');
   const [blockDuplicates, setBlockDuplicates] = useState(true);
   const [requireSenderName, setRequireSenderName] = useState(false);
+  const [autoSubfolder, setAutoSubfolder] = useState(true);
+  const [askSenderNote, setAskSenderNote] = useState(false);
+  const [autoTrashHours, setAutoTrashHours] = useState('');
+  const [fileTypePreset, setFileTypePreset] = useState<FileTypePreset>('any');
+  const [customExtensions, setCustomExtensions] = useState('');
+  const [thankYouMessage, setThankYouMessage] = useState('');
   const [isCreating, setIsCreating] = useState(false);
+
+  // Privacy-safe upload arrival alerts (counts only — never filenames)
+  const [alertsEnabled, setAlertsEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(ALERTS_ENABLED_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(ALERTS_SOUND_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [arrivalToast, setArrivalToast] = useState<string | null>(null);
+  const linkCountsRef = useRef<Map<string, number>>(new Map());
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Feedback & QR modal
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [qrCopied, setQrCopied] = useState(false);
   const [qrState, setQrState] = useState<{ label: string; url: string; dataUrl: string } | null>(null);
 
   useEffect(() => {
@@ -180,6 +278,85 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
     };
   }, [session?.accessToken]);
 
+  // Persist alert preferences locally
+  useEffect(() => {
+    try {
+      localStorage.setItem(ALERTS_ENABLED_KEY, alertsEnabled ? '1' : '0');
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [alertsEnabled]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(ALERTS_SOUND_KEY, soundEnabled ? '1' : '0');
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [soundEnabled]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  // Poll aggregate upload counts ONLY (never fetches file names or metadata)
+  useEffect(() => {
+    if (!session?.accessToken || !alertsEnabled) {
+      return;
+    }
+    const activeLinks = links.filter(
+      l =>
+        !l.revoked &&
+        (!l.expiresAt || Date.now() < l.expiresAt) &&
+        /^[a-zA-Z0-9_-]{6,80}$/.test(l.id)
+    );
+    if (activeLinks.length === 0) return;
+
+    let cancelled = false;
+    const checkCounts = async () => {
+      if (cancelled || document.visibilityState === 'hidden') return;
+      for (const link of activeLinks.slice(0, 12)) {
+        if (cancelled) return;
+        try {
+          const q = encodeURIComponent(
+            `trashed = false and mimeType != 'application/vnd.google-apps.folder' and appProperties has { key='ds_link_id' and value='${link.id}' }`
+          );
+          const res = await fetch(
+            `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id)&pageSize=100`,
+            { headers: { Authorization: `Bearer ${session.accessToken}` } }
+          );
+          if (!res.ok) continue;
+          const data = (await res.json()) as { files?: Array<{ id: string }> };
+          const count = Array.isArray(data.files) ? data.files.length : 0;
+          const prev = linkCountsRef.current.get(link.id);
+          linkCountsRef.current.set(link.id, count);
+          if (typeof prev === 'number' && count > prev && !cancelled) {
+            const msg = `New upload received on ${link.label}`;
+            setArrivalToast(msg);
+            if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+            toastTimerRef.current = setTimeout(() => {
+              setArrivalToast(curr => (curr === msg ? null : curr));
+            }, 5000);
+            if (soundEnabled) playGentleChime();
+          }
+        } catch {
+          // ignore transient network failures silently
+        }
+      }
+    };
+
+    void checkCounts();
+    const timer = setInterval(() => {
+      void checkCounts();
+    }, 45_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [session?.accessToken, alertsEnabled, soundEnabled, links]);
+
   const buildShareUrl = (token: string) => `${window.location.origin}/?d=${encodeURIComponent(token)}`;
 
   const handleCreateLink = async (e: React.FormEvent) => {
@@ -213,6 +390,15 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
         throw new Error('Passcode must be at least 4 characters.');
       }
 
+      const presetObj = FILE_TYPE_PRESETS.find(p => p.id === fileTypePreset);
+      const resolvedExtensions =
+        fileTypePreset === 'custom'
+          ? normalizeExtensionsInput(customExtensions)
+          : presetObj?.exts || [];
+      if (fileTypePreset === 'custom' && resolvedExtensions.length === 0) {
+        throw new Error('Enter at least one valid extension (for example: .pdf, .mp4, .zip).');
+      }
+
       const res = await fetch('/api/drop/create', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -231,6 +417,11 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
           maxTotalBytes: maxTotalBytes ? Number(maxTotalBytes) : null,
           blockDuplicates,
           requireSenderName,
+          autoSubfolder,
+          askSenderNote,
+          autoTrashHours: autoTrashHours ? Number(autoTrashHours) : null,
+          allowedExtensions: resolvedExtensions.length > 0 ? resolvedExtensions : undefined,
+          thankYouMessage: thankYouMessage.trim() || undefined,
         }),
       });
       const data = await res.json();
@@ -254,6 +445,11 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
         maxTotalBytes: data.maxTotalBytes ?? null,
         blockDuplicates: data.blockDuplicates !== false,
         requireSenderName: Boolean(data.requireSenderName),
+        autoSubfolder: Boolean(data.autoSubfolder),
+        askSenderNote: Boolean(data.askSenderNote),
+        autoTrashHours: data.autoTrashHours ?? null,
+        allowedExtensions: Array.isArray(data.allowedExtensions) ? data.allowedExtensions : [],
+        thankYouMessage: typeof data.thankYouMessage === 'string' ? data.thankYouMessage : '',
       };
 
       const updatedRegistry = await addLinkToRegistry(session.accessToken, record);
@@ -261,6 +457,9 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
       setLabel('');
       setPasscode('');
       setCustomExpiry('');
+      setFileTypePreset('any');
+      setCustomExtensions('');
+      setThankYouMessage('');
 
       if (!data.isOfflineCapable) {
         setWarning(
@@ -296,11 +495,70 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
   const handleOpenQr = async (link: DropLinkRecord) => {
     const url = buildShareUrl(link.token);
     const dataUrl = await QRCode.toDataURL(url, {
-      width: 280,
+      width: 512,
       margin: 2,
       color: { dark: '#0f172a', light: '#ffffff' },
     });
+    setQrCopied(false);
     setQrState({ label: link.label, url, dataUrl });
+  };
+
+  const handleDownloadQrPng = async () => {
+    if (!qrState) return;
+    try {
+      const img = new Image();
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error('Could not render QR image'));
+        img.src = qrState.dataUrl;
+      });
+      const width = 640;
+      const height = 780;
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, width, height);
+
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(20, 20, width - 40, height - 40);
+
+      ctx.fillStyle = '#0f172a';
+      ctx.font = 'bold 28px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('DriveShield', width / 2, 74);
+
+      ctx.drawImage(img, 80, 100, 480, 480);
+
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '600 26px system-ui, -apple-system, sans-serif';
+      const title = qrState.label.length > 34 ? `${qrState.label.slice(0, 31)}...` : qrState.label;
+      ctx.fillText(title, width / 2, 646);
+
+      ctx.fillStyle = '#64748b';
+      ctx.font = '400 20px system-ui, -apple-system, sans-serif';
+      ctx.fillText('Scan to upload privately · No sign-in required', width / 2, 690);
+
+      const pngUrl = canvas.toDataURL('image/png');
+      const slug =
+        qrState.label
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 40) || 'drop-link';
+      const a = document.createElement('a');
+      a.href = pngUrl;
+      a.download = `driveshield-qr-${slug}.png`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch {
+      setError('Could not export QR image.');
+    }
   };
 
   const handleRevoke = async (linkId: string) => {
@@ -396,6 +654,7 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
           pendingSharedFiles={pendingSharedFiles}
           onConsumeSharedFiles={onConsumeSharedFiles}
           onAddDeviceFile={onAddDeviceFile}
+          onRecordDeviceFileDownload={onRecordDeviceFileDownload}
           onDeleteDeviceFile={onDeleteDeviceFile}
           onSyncNow={onSyncNow}
         />
@@ -589,6 +848,52 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
             </div>
           )}
 
+          {/* File-type allowlist & custom confirmation message */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div className="space-y-1.5">
+              <label htmlFor="file-type-preset" className="text-xs font-medium text-slate-700 block">
+                Allowed file types
+              </label>
+              <select
+                id="file-type-preset"
+                value={fileTypePreset}
+                onChange={e => setFileTypePreset(e.target.value as FileTypePreset)}
+                className="w-full px-2.5 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[40px]"
+              >
+                {FILE_TYPE_PRESETS.map(opt => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+              {fileTypePreset === 'custom' && (
+                <input
+                  type="text"
+                  value={customExtensions}
+                  onChange={e => setCustomExtensions(e.target.value)}
+                  maxLength={160}
+                  placeholder=".pdf, .mp4, .zip"
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 font-mono min-h-[40px]"
+                />
+              )}
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="thank-you-msg" className="text-xs font-medium text-slate-700 block">
+                Thank-you message (optional)
+              </label>
+              <input
+                id="thank-you-msg"
+                type="text"
+                value={thankYouMessage}
+                onChange={e => setThankYouMessage(e.target.value)}
+                maxLength={240}
+                placeholder="Shown after upload completes (e.g., Thanks! I will review this today.)"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[40px]"
+              />
+            </div>
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
             <div className="flex flex-wrap items-center gap-x-5 gap-y-2.5">
               <div className="flex items-center gap-2">
@@ -603,6 +908,24 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
                 >
                   {SIZE_OPTIONS.map(opt => (
                     <option key={opt.bytes} value={opt.bytes}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <label htmlFor="auto-trash" className="text-xs font-medium text-slate-700 whitespace-nowrap">
+                  Auto-trash after
+                </label>
+                <select
+                  id="auto-trash"
+                  value={autoTrashHours}
+                  onChange={e => setAutoTrashHours(e.target.value)}
+                  className="px-2.5 py-1.5 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[38px]"
+                >
+                  {AUTO_TRASH_OPTIONS.map(opt => (
+                    <option key={opt.label} value={opt.value}>
                       {opt.label}
                     </option>
                   ))}
@@ -636,7 +959,27 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
                   onChange={e => setRequireSenderName(e.target.checked)}
                   className="w-4 h-4 rounded border-slate-300 text-blue-700"
                 />
-                <span>Prefix sender name</span>
+                <span>Require sender name</span>
+              </label>
+
+              <label className="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={autoSubfolder}
+                  onChange={e => setAutoSubfolder(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-300 text-blue-700"
+                />
+                <span>Auto-subfolder by sender</span>
+              </label>
+
+              <label className="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={askSenderNote}
+                  onChange={e => setAskSenderNote(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-300 text-blue-700"
+                />
+                <span>Ask sender note</span>
               </label>
             </div>
 
@@ -679,12 +1022,43 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
 
       {/* Links List */}
       <section className="space-y-3">
-        <h2 className="text-base font-semibold text-slate-900">
-          Your links
-          <span className="ml-2 text-sm font-normal text-slate-500 tabular-nums">
-            {links.length}
-          </span>
-        </h2>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-base font-semibold text-slate-900">
+            Your links
+            <span className="ml-2 text-sm font-normal text-slate-500 tabular-nums">
+              {links.length}
+            </span>
+          </h2>
+
+          <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={alertsEnabled}
+                onChange={e => setAlertsEnabled(e.target.checked)}
+                className="w-3.5 h-3.5 rounded border-slate-300 text-blue-700"
+              />
+              <Bell className="w-3.5 h-3.5 text-slate-500" />
+              <span>Alert on new upload</span>
+            </label>
+
+            {alertsEnabled && (
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={soundEnabled}
+                  onChange={e => {
+                    const next = e.target.checked;
+                    setSoundEnabled(next);
+                    if (next) playGentleChime();
+                  }}
+                  className="w-3.5 h-3.5 rounded border-slate-300 text-blue-700"
+                />
+                <span>Chime sound</span>
+              </label>
+            )}
+          </div>
+        </div>
 
         <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100">
           {isLoading ? (
@@ -744,7 +1118,37 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
                     {link.requireSenderName && (
                       <>
                         <span aria-hidden="true">·</span>
-                        <span>Sender prefix</span>
+                        <span>Sender required</span>
+                      </>
+                    )}
+                    {link.autoSubfolder && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>Auto-subfolder</span>
+                      </>
+                    )}
+                    {link.askSenderNote && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>Sender note</span>
+                      </>
+                    )}
+                    {link.autoTrashHours && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>Auto-trash {formatTrashDuration(link.autoTrashHours)}</span>
+                      </>
+                    )}
+                    {Array.isArray(link.allowedExtensions) && link.allowedExtensions.length > 0 && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>Only: {link.allowedExtensions.slice(0, 5).map(e => e.toUpperCase()).join(', ')}{link.allowedExtensions.length > 5 ? ` +${link.allowedExtensions.length - 5}` : ''}</span>
+                      </>
+                    )}
+                    {link.thankYouMessage && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>Custom reply</span>
                       </>
                     )}
                     {link.expiresAt && (
@@ -845,16 +1249,49 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
             <p className="text-xs text-slate-500">
               Scan to open the upload-only drop page on any phone.
             </p>
-            <button
-              onClick={async () => {
-                await navigator.clipboard.writeText(qrState.url).catch(() => {});
-                setQrState(null);
-              }}
-              className="w-full py-2.5 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors min-h-[42px]"
-            >
-              Copy link & close
-            </button>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  await navigator.clipboard.writeText(qrState.url).catch(() => {});
+                  setQrCopied(true);
+                  setTimeout(() => setQrCopied(false), 1800);
+                }}
+                className="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors min-h-[42px]"
+              >
+                {qrCopied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                <span>{qrCopied ? 'Copied' : 'Copy link'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadQrPng}
+                className="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 text-sm font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors min-h-[42px]"
+              >
+                <Download className="w-4 h-4" />
+                <span>Download PNG</span>
+              </button>
+            </div>
           </div>
+        </div>
+      )}
+
+      {/* Non-blocking upload arrival toast (count-only, zero filenames) */}
+      {arrivalToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-5 right-5 z-50 bg-slate-900 text-white text-sm px-4 py-3 rounded-xl shadow-lg flex items-center gap-3 max-w-xs"
+        >
+          <Bell className="w-4 h-4 text-blue-300 shrink-0" />
+          <span className="leading-snug">{arrivalToast}</span>
+          <button
+            type="button"
+            onClick={() => setArrivalToast(null)}
+            className="text-slate-400 hover:text-white shrink-0"
+            aria-label="Dismiss notification"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
       )}
         </>

@@ -80,6 +80,12 @@ export interface DeviceDropFileItem {
   deleted?: boolean;
   /** Optional auto-delete after first download on another device */
   autoDeleteAfterDownload?: boolean;
+  /** Optional burn limit: delete from Drive after N downloads (e.g. 1, 3, 5) */
+  maxDownloads?: number | null;
+  /** Tracked download count synced across devices */
+  downloadCount?: number;
+  /** Optional scheduled auto-trash timestamp (ms) */
+  expiresAt?: number | null;
 }
 
 export interface SyncStatusState {
@@ -115,6 +121,16 @@ export interface DropLinkRecord {
   blockDuplicates?: boolean;
   /** Require sender name and prefix uploaded filenames */
   requireSenderName?: boolean;
+  /** Auto-create a subfolder per sender/date inside target Drive folder */
+  autoSubfolder?: boolean;
+  /** Show an optional message/note box alongside file uploads */
+  askSenderNote?: boolean;
+  /** Schedule uploaded files to be flagged for auto-trash after N hours */
+  autoTrashHours?: number | null;
+  /** Optional lowercase extension allowlist (e.g. ["pdf", "png"]) */
+  allowedExtensions?: string[];
+  /** Optional custom confirmation message displayed after upload or note */
+  thankYouMessage?: string;
 }
 
 export interface DropLinkRegistry {

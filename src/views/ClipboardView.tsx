@@ -5,6 +5,8 @@ import {
   Download,
   ExternalLink,
   ImagePlus,
+  Lock,
+  LockOpen,
   Pin,
   RefreshCw,
   Search,
@@ -17,6 +19,12 @@ import {
   classifyContent,
   getSafeExternalUrl,
 } from '../services/driveClipboardEngine';
+import {
+  decryptClipboardText,
+  encryptClipboardText,
+  isEncryptedPayload,
+  verifyPassphraseAgainstSamples,
+} from '../utils/clipboardCrypto';
 import { formatBytes, formatExactTimestamp, formatTimeOnly } from '../utils/formatters';
 
 const AUTO_SYNC_FOCUS_KEY = 'ds_auto_sync_focus_v1';
@@ -217,8 +225,20 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
   const [filterKind, setFilterKind] = useState<'all' | 'text' | 'url' | 'code' | 'image'>('all');
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  // Optional client-side E2EE passphrase (stays in memory only, never sent to Drive/server)
+  const [passphrase, setPassphrase] = useState<string>('');
+  const [passphraseInput, setPassphraseInput] = useState<string>('');
+  const [showLockPanel, setShowLockPanel] = useState(false);
+  const [lockError, setLockError] = useState<string | null>(null);
+  const [isCheckingLock, setIsCheckingLock] = useState(false);
+  const [editorText, setEditorText] = useState<string>(() =>
+    isEncryptedPayload(liveText) ? '' : liveText
+  );
+  const [decryptedMap, setDecryptedMap] = useState<Record<string, string>>({});
   const lastAutoCopiedRef = useRef<string>('');
   const lastAutoSyncedRef = useRef<string>('');
+  const lastLocalEncryptRef = useRef<string>('');
+  const encryptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -246,11 +266,11 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
           text &&
           text.trim() &&
           text !== lastAutoSyncedRef.current &&
-          text !== liveText
+          text !== editorText
         ) {
           lastAutoSyncedRef.current = text;
-          onLiveTextChange(text);
-          onRecordHistory(text);
+          pushLiveText(text);
+          pushRecordHistory(text);
           showNotice('Synced clipboard on focus', 1800);
         }
       } catch {
@@ -259,47 +279,228 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
     };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
-  }, [autoSyncFocus, isSignedIn, liveText, onLiveTextChange, onRecordHistory]);
+  }, [autoSyncFocus, isSignedIn, editorText, passphrase]);
 
   // Optional auto-copy when tab is focused and remote device updates liveText
   useEffect(() => {
-    if (!autoCopy || !liveText || liveText === lastAutoCopiedRef.current) return;
+    if (!autoCopy || !editorText || editorText === lastAutoCopiedRef.current) return;
     if (document.visibilityState !== 'visible' || !document.hasFocus()) return;
     if (navigator.clipboard?.writeText) {
       navigator.clipboard
-        .writeText(liveText)
+        .writeText(editorText)
         .then(() => {
-          lastAutoCopiedRef.current = liveText;
+          lastAutoCopiedRef.current = editorText;
           showNotice('Copied incoming update to clipboard', 2200);
         })
         .catch(() => {
           // browsers may block writes without recent gesture
         });
     }
-  }, [autoCopy, liveText]);
+  }, [autoCopy, editorText]);
 
-  const detectedKind = useMemo(() => classifyContent(liveText), [liveText]);
+  const liveIsEncrypted = isEncryptedPayload(liveText);
+  const liveIsLocked = liveIsEncrypted && !passphrase;
+  const hasAnyEncrypted = useMemo(
+    () =>
+      liveIsEncrypted ||
+      history.some(i => isEncryptedPayload(i.content)) ||
+      items.some(i => isEncryptedPayload(i.content)),
+    [liveIsEncrypted, history, items]
+  );
+
+  // Keep editorText synced when liveText arrives from another device or unlocks
+  useEffect(() => {
+    if (!isEncryptedPayload(liveText)) {
+      setEditorText(liveText);
+      return;
+    }
+    if (liveText === lastLocalEncryptRef.current) return;
+    if (!passphrase) {
+      setEditorText('');
+      return;
+    }
+    let active = true;
+    decryptClipboardText(liveText, passphrase)
+      .then(plain => {
+        if (active) setEditorText(plain);
+      })
+      .catch(() => {
+        if (active) setEditorText('');
+      });
+    return () => {
+      active = false;
+    };
+  }, [liveText, passphrase]);
+
+  // Decrypt history & pinned items whenever passphrase or lists update
+  useEffect(() => {
+    if (!passphrase) {
+      setDecryptedMap({});
+      return;
+    }
+    const allEncrypted = [...history, ...items].filter(i => isEncryptedPayload(i.content));
+    if (allEncrypted.length === 0) return;
+    let active = true;
+    Promise.all(
+      allEncrypted.map(async entry => {
+        try {
+          const plain = await decryptClipboardText(entry.content, passphrase);
+          return [entry.id, plain] as const;
+        } catch {
+          return null;
+        }
+      })
+    ).then(results => {
+      if (!active) return;
+      const next: Record<string, string> = {};
+      for (const pair of results) {
+        if (pair) next[pair[0]] = pair[1];
+      }
+      setDecryptedMap(next);
+    });
+    return () => {
+      active = false;
+    };
+  }, [passphrase, history, items]);
+
+  useEffect(() => {
+    return () => {
+      if (encryptTimerRef.current) clearTimeout(encryptTimerRef.current);
+    };
+  }, []);
+
+  const pushLiveText = (plain: string) => {
+    setEditorText(plain);
+    if (!passphrase) {
+      onLiveTextChange(plain);
+      return;
+    }
+    if (encryptTimerRef.current) clearTimeout(encryptTimerRef.current);
+    if (!plain) {
+      lastLocalEncryptRef.current = '';
+      onLiveTextChange('');
+      return;
+    }
+    const activePass = passphrase;
+    encryptTimerRef.current = setTimeout(() => {
+      void encryptClipboardText(plain, activePass).then(cipher => {
+        lastLocalEncryptRef.current = cipher;
+        onLiveTextChange(cipher);
+      });
+    }, 180);
+  };
+
+  const pushRecordHistory = (plain: string) => {
+    if (!plain.trim()) return;
+    if (!passphrase) {
+      onRecordHistory(plain);
+      return;
+    }
+    const activePass = passphrase;
+    void encryptClipboardText(plain, activePass).then(cipher => {
+      onRecordHistory(cipher);
+    });
+  };
+
+  const pushPinItem = (plain: string) => {
+    if (!plain.trim()) return;
+    if (!passphrase) {
+      onPinItem(plain);
+      return;
+    }
+    const activePass = passphrase;
+    void encryptClipboardText(plain, activePass).then(cipher => {
+      onPinItem(cipher);
+    });
+  };
+
+  const handleEnableOrUnlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const candidate = passphraseInput.trim();
+    if (candidate.length < 4) {
+      setLockError('Passphrase must be at least 4 characters.');
+      return;
+    }
+    setLockError(null);
+    setIsCheckingLock(true);
+    try {
+      const samples = [
+        liveText,
+        ...history.map(i => i.content),
+        ...items.map(i => i.content),
+      ];
+      const ok = await verifyPassphraseAgainstSamples(samples, candidate);
+      if (!ok) {
+        setLockError('Incorrect passphrase for the encrypted items on this device.');
+        return;
+      }
+      setPassphrase(candidate);
+      setPassphraseInput('');
+      setShowLockPanel(false);
+
+      // If turning on encryption for plaintext currently in pad, encrypt it right away
+      if (editorText && !isEncryptedPayload(liveText)) {
+        const cipher = await encryptClipboardText(editorText, candidate);
+        lastLocalEncryptRef.current = cipher;
+        onLiveTextChange(cipher);
+      }
+      showNotice(
+        hasAnyEncrypted
+          ? 'Clipboard unlocked on this device'
+          : 'Encryption enabled — enter this same passphrase on your other device to view',
+        3200
+      );
+    } finally {
+      setIsCheckingLock(false);
+    }
+  };
+
+  const handleDisableEncryption = () => {
+    const currentPlain = editorText;
+    setPassphrase('');
+    setPassphraseInput('');
+    setShowLockPanel(false);
+    if (currentPlain) {
+      lastLocalEncryptRef.current = '';
+      onLiveTextChange(currentPlain);
+    }
+    showNotice('Encryption turned off for new edits on this device', 2600);
+  };
+
+  const detectedKind = useMemo(() => classifyContent(editorText), [editorText]);
   const useMonospace = monoMode === 'mono' || (monoMode === 'auto' && detectedKind === 'code');
-  const liveUrl = useMemo(() => getSafeExternalUrl(liveText), [liveText]);
+  const liveUrl = useMemo(() => getSafeExternalUrl(editorText), [editorText]);
   const wordCount = useMemo(() => {
-    const trimmed = liveText.trim();
+    const trimmed = editorText.trim();
     if (!trimmed) return 0;
     return trimmed.split(/\s+/).length;
-  }, [liveText]);
+  }, [editorText]);
 
   const sourceList = listTab === 'history' ? history : items;
+
+  const getDisplayContent = (item: ClipboardItem): { text: string; locked: boolean } => {
+    if (!isEncryptedPayload(item.content)) {
+      return { text: item.content, locked: false };
+    }
+    const dec = decryptedMap[item.id];
+    if (typeof dec === 'string') {
+      return { text: dec, locked: false };
+    }
+    return { text: '', locked: true };
+  };
 
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return sourceList.filter(item => {
       if (filterKind !== 'all' && item.kind !== filterKind) return false;
       if (q) {
-        const hay = `${item.content} ${item.imageName || ''} ${item.deviceLabel} ${item.kind}`.toLowerCase();
+        const resolved = isEncryptedPayload(item.content) ? decryptedMap[item.id] || '' : item.content;
+        const hay = `${resolved} ${item.imageName || ''} ${item.deviceLabel} ${item.kind}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [sourceList, filterKind, searchQuery]);
+  }, [sourceList, filterKind, searchQuery, decryptedMap]);
 
   const copyText = async (text: string, key: string) => {
     if (!text) return;
@@ -322,13 +523,15 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
       if (!Number.isInteger(digit) || digit < 1 || digit > 9) return;
       const target = filteredItems[digit - 1];
       if (!target || target.kind === 'image') return;
+      const resolved = getDisplayContent(target);
+      if (resolved.locked || !resolved.text) return;
       e.preventDefault();
-      void copyText(target.content, target.id);
+      void copyText(resolved.text, target.id);
       showNotice(`Copied item #${digit} (${listTab})`, 1600);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [filteredItems, listTab]);
+  }, [filteredItems, listTab, decryptedMap]);
 
   const handleImageUpload = async (blob: Blob, name?: string) => {
     if (!isSignedIn) {
@@ -366,8 +569,8 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
             const text = await txtBlob.text();
             if (text) {
               lastAutoSyncedRef.current = text;
-              onLiveTextChange(text);
-              onRecordHistory(text);
+              pushLiveText(text);
+              pushRecordHistory(text);
               return;
             }
           }
@@ -380,8 +583,8 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
       const text = await navigator.clipboard.readText();
       if (text) {
         lastAutoSyncedRef.current = text;
-        onLiveTextChange(text);
-        onRecordHistory(text);
+        pushLiveText(text);
+        pushRecordHistory(text);
       }
     } catch {
       showNotice('Paste directly inside the box with Ctrl+V or long-press.', 2800);
@@ -407,28 +610,28 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
       const val = textareaRef.current?.value;
       if (val && val.trim()) {
         lastAutoSyncedRef.current = val;
-        onRecordHistory(val);
+        pushRecordHistory(val);
       }
     });
   };
 
   const handleTrimWhitespace = () => {
-    if (!liveText) return;
-    const cleaned = liveText
+    if (!editorText) return;
+    const cleaned = editorText
       .replace(/\r\n/g, '\n')
       .split('\n')
       .map(line => line.trimEnd())
       .join('\n')
       .trim();
-    if (cleaned !== liveText) {
-      onLiveTextChange(cleaned);
+    if (cleaned !== editorText) {
+      pushLiveText(cleaned);
       setNotice('Trimmed extra whitespace');
       setTimeout(() => setNotice(null), 1600);
     }
   };
 
   const handlePinWithNotice = (text: string) => {
-    onPinItem(text);
+    pushPinItem(text);
     setNotice('Pinned to synced snippets');
     setTimeout(() => setNotice(null), 1800);
   };
@@ -463,7 +666,28 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
             </p>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setLockError(null);
+                setShowLockPanel(prev => !prev);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 min-h-[40px] ${
+                passphrase
+                  ? 'text-emerald-800 bg-emerald-50 border-emerald-200 hover:bg-emerald-100'
+                  : hasAnyEncrypted
+                  ? 'text-amber-900 bg-amber-50 border-amber-200 hover:bg-amber-100'
+                  : 'text-slate-700 bg-white border-slate-200 hover:bg-slate-50'
+              }`}
+              title="Optional end-to-end passphrase encryption for clipboard text"
+            >
+              {passphrase ? <LockOpen className="w-4 h-4" /> : <Lock className="w-4 h-4" />}
+              <span>
+                {passphrase ? 'Encrypted' : hasAnyEncrypted ? 'Unlock' : 'Encrypt'}
+              </span>
+            </button>
+
             {!isSignedIn && (
               <button
                 onClick={onSignIn}
@@ -487,19 +711,106 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
           </div>
         </div>
 
+        {/* Optional Passphrase Lock Panel (zero server knowledge) */}
+        {(showLockPanel || liveIsLocked) && (
+          <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-0.5">
+                <p className="text-sm font-semibold text-slate-900">
+                  {passphrase
+                    ? 'Clipboard encryption is active'
+                    : hasAnyEncrypted
+                    ? 'Unlock encrypted clipboard'
+                    : 'Encrypt clipboard text across devices'}
+                </p>
+                <p className="text-xs text-slate-600">
+                  {passphrase
+                    ? 'New text is locked in your browser with AES-256 before syncing to Drive. Use this same passphrase on your other device.'
+                    : hasAnyEncrypted
+                    ? 'Enter your passphrase on this device to view locked notes. The passphrase never leaves your browser.'
+                    : 'Optional safety lock: encrypts text in your browser before it reaches Google Drive. Lose the passphrase and locked text cannot be recovered.'}
+                </p>
+              </div>
+              {showLockPanel && (
+                <button
+                  type="button"
+                  onClick={() => setShowLockPanel(false)}
+                  className="p-1 text-slate-400 hover:text-slate-700 rounded"
+                  aria-label="Close encryption panel"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+
+            {passphrase ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPassphrase('');
+                    setShowLockPanel(false);
+                    showNotice('Locked — enter passphrase to view encrypted items', 2200);
+                  }}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors min-h-[36px]"
+                >
+                  Lock now
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDisableEncryption}
+                  className="px-3.5 py-2 text-xs font-medium text-red-700 hover:bg-red-50 rounded-lg transition-colors min-h-[36px]"
+                >
+                  Turn off encryption
+                </button>
+              </div>
+            ) : (
+              <form onSubmit={handleEnableOrUnlock} className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="password"
+                  value={passphraseInput}
+                  onChange={e => {
+                    setPassphraseInput(e.target.value);
+                    setLockError(null);
+                  }}
+                  placeholder={hasAnyEncrypted ? 'Enter passphrase to unlock' : 'Create passphrase (min 4 chars)'}
+                  className="flex-1 px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[40px]"
+                  autoComplete="off"
+                />
+                <button
+                  type="submit"
+                  disabled={isCheckingLock}
+                  className="px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap min-h-[40px]"
+                >
+                  {isCheckingLock ? 'Checking...' : hasAnyEncrypted ? 'Unlock' : 'Enable lock'}
+                </button>
+              </form>
+            )}
+            {lockError && <p className="text-xs text-red-700">{lockError}</p>}
+          </div>
+        )}
+
         {/* Live Sync Pad (Single-level elevation surface, limitless text) */}
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-100 bg-slate-50/70">
             <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-600">
               <span className="font-medium text-slate-800">
-                {detectedKind === 'url' ? 'Link' : detectedKind === 'code' ? 'Code' : 'Text'}
+                {liveIsLocked
+                  ? 'Locked'
+                  : detectedKind === 'url'
+                  ? 'Link'
+                  : detectedKind === 'code'
+                  ? 'Code'
+                  : 'Text'}
               </span>
               <span aria-hidden="true">·</span>
               <span className="tabular-nums font-mono">{wordCount.toLocaleString()} words</span>
               <span aria-hidden="true">·</span>
-              <span className="tabular-nums font-mono">{liveText.length.toLocaleString()} chars</span>
+              <span className="tabular-nums font-mono">{editorText.length.toLocaleString()} chars</span>
               <span aria-hidden="true">·</span>
-              <span className="text-slate-500">No text limit</span>
+              <span className="text-slate-500">
+                {passphrase ? 'AES-256 locked' : 'No text limit'}
+              </span>
             </div>
 
             <div className="flex items-center gap-1 p-0.5 bg-slate-200/70 rounded-lg">
@@ -521,13 +832,18 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
 
           <textarea
             ref={textareaRef}
-            value={liveText}
-            onChange={e => onLiveTextChange(e.target.value)}
+            value={editorText}
+            onChange={e => pushLiveText(e.target.value)}
             onPaste={handleTextareaPaste}
-            placeholder="Type or paste any length of text, link, or code snippet here. It syncs straight through your Google Drive app storage and saves automatically to History."
+            disabled={liveIsLocked}
+            placeholder={
+              liveIsLocked
+                ? 'This synced clipboard is encrypted. Enter your passphrase above to unlock and edit it.'
+                : 'Type or paste any length of text, link, or code snippet here. It syncs straight through your Google Drive app storage and saves automatically to History.'
+            }
             rows={8}
             spellCheck={!useMonospace}
-            className={`w-full p-4 sm:p-5 text-slate-900 placeholder:text-slate-400 bg-white resize-y min-h-[200px] border-0 focus:outline-none focus:ring-0 leading-relaxed ${
+            className={`w-full p-4 sm:p-5 text-slate-900 placeholder:text-slate-400 bg-white disabled:bg-slate-50 resize-y min-h-[200px] border-0 focus:outline-none focus:ring-0 leading-relaxed ${
               useMonospace ? 'font-mono text-sm' : 'text-[15px]'
             }`}
           />
@@ -535,8 +851,8 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-t border-slate-100 bg-slate-50/50">
             <div className="flex flex-wrap items-center gap-2">
               <button
-                onClick={() => copyText(liveText, 'live')}
-                disabled={!liveText}
+                onClick={() => copyText(editorText, 'live')}
+                disabled={!editorText || liveIsLocked}
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-40 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
               >
                 {copiedKey === 'live' ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
@@ -545,7 +861,8 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
 
               <button
                 onClick={handlePasteFromClipboard}
-                className="px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+                disabled={liveIsLocked}
+                className="px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
               >
                 Paste
               </button>
@@ -573,8 +890,8 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
               </button>
 
               <button
-                onClick={() => handlePinWithNotice(liveText)}
-                disabled={!liveText.trim()}
+                onClick={() => handlePinWithNotice(editorText)}
+                disabled={!editorText.trim() || liveIsLocked}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
               >
                 <Pin className="w-4 h-4" />
@@ -583,14 +900,14 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
 
               <button
                 onClick={handleTrimWhitespace}
-                disabled={!liveText}
+                disabled={!editorText || liveIsLocked}
                 className="px-3 py-2 text-sm font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
                 title="Remove leading and trailing extra whitespace"
               >
                 Trim
               </button>
 
-              {liveUrl && (
+              {liveUrl && !liveIsLocked && (
                 <a
                   href={liveUrl}
                   target="_blank"
@@ -603,8 +920,13 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
               )}
 
               <button
-                onClick={onClearLive}
-                disabled={!liveText}
+                onClick={() => {
+                  if (encryptTimerRef.current) clearTimeout(encryptTimerRef.current);
+                  lastLocalEncryptRef.current = '';
+                  setEditorText('');
+                  onClearLive();
+                }}
+                disabled={!editorText && !liveIsEncrypted}
                 className="px-3 py-2 text-sm font-medium text-slate-500 hover:text-red-700 hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
               >
                 Clear
@@ -773,10 +1095,13 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
           ) : (
             filteredItems.map((item, idx) => {
               const isImage = item.kind === 'image';
-              const safeUrl = item.kind === 'url' ? getSafeExternalUrl(item.content) : null;
+              const isEnc = !isImage && isEncryptedPayload(item.content);
+              const resolved = !isImage ? getDisplayContent(item) : { text: '', locked: false };
+              const displayKind = isEnc && !resolved.locked ? classifyContent(resolved.text) : item.kind;
+              const safeUrl = !resolved.locked && displayKind === 'url' ? getSafeExternalUrl(resolved.text) : null;
               const isHistory = listTab === 'history';
               const exactTime = formatExactTimestamp(item.createdAt);
-              const shortcutNum = !isImage && idx < 9 ? idx + 1 : null;
+              const shortcutNum = !isImage && !resolved.locked && idx < 9 ? idx + 1 : null;
               return (
                 <article
                   key={item.id}
@@ -796,7 +1121,7 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
                         </>
                       )}
                       <span className="capitalize">
-                        {item.kind === 'url' ? 'Link' : item.kind}
+                        {isEnc ? 'Encrypted' : displayKind === 'url' ? 'Link' : displayKind}
                       </span>
                       <span aria-hidden="true">·</span>
                       <span>{item.deviceLabel}</span>
@@ -810,6 +1135,20 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
                         onDownloadImage={onDownloadImage}
                         onNotify={msg => showNotice(msg, 2800)}
                       />
+                    ) : resolved.locked ? (
+                      <div className="flex items-center justify-between gap-3 py-2 px-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          <span>Locked — enter your passphrase above to view this entry</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowLockPanel(true)}
+                          className="font-medium text-blue-700 hover:underline whitespace-nowrap shrink-0"
+                        >
+                          Unlock
+                        </button>
+                      </div>
                     ) : safeUrl ? (
                       <a
                         href={safeUrl}
@@ -817,25 +1156,25 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
                         rel="noopener noreferrer"
                         className="block text-sm font-medium text-blue-700 hover:underline break-all"
                       >
-                        {item.content}
+                        {resolved.text}
                       </a>
                     ) : (
                       <pre
                         className={`whitespace-pre-wrap break-words text-slate-800 m-0 max-h-60 overflow-y-auto ${
-                          item.kind === 'code'
+                          displayKind === 'code'
                             ? 'font-mono text-xs sm:text-[13px] bg-slate-50 border border-slate-100 rounded-lg p-3 leading-relaxed'
                             : 'font-sans text-sm leading-relaxed'
                         }`}
                       >
-                        {item.content}
+                        {resolved.text}
                       </pre>
                     )}
                   </div>
 
                   <div className="flex items-center gap-1 shrink-0">
-                    {!isImage && (
+                    {!isImage && !resolved.locked && (
                       <button
-                        onClick={() => copyText(item.content, item.id)}
+                        onClick={() => copyText(resolved.text, item.id)}
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap min-h-[36px]"
                         title="Copy entry"
                       >
@@ -848,9 +1187,9 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
                       </button>
                     )}
 
-                    {isHistory && !isImage && (
+                    {isHistory && !isImage && !resolved.locked && (
                       <button
-                        onClick={() => handlePinWithNotice(item.content)}
+                        onClick={() => handlePinWithNotice(resolved.text)}
                         className="p-2 text-slate-500 hover:text-blue-700 hover:bg-blue-50 rounded-lg transition-colors min-h-[36px] min-w-[36px] flex items-center justify-center"
                         title="Pin permanently"
                         aria-label="Pin entry permanently"
@@ -859,9 +1198,9 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
                       </button>
                     )}
 
-                    {!isImage && (
+                    {!isImage && !resolved.locked && (
                       <button
-                        onClick={() => onLiveTextChange(item.content)}
+                        onClick={() => pushLiveText(resolved.text)}
                         className="p-2 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors min-h-[36px] min-w-[36px] flex items-center justify-center"
                         title="Load into live pad"
                         aria-label="Load entry into live pad"

@@ -122,12 +122,94 @@ async function probeServerOffset(sessionUri: string, totalSize: number): Promise
   }
 }
 
+let currentXhr: XMLHttpRequest | null = null;
+const MAX_SINGLE_STREAM_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB continuous stream without stop-and-go pauses
+
+function streamPutWithXhr(
+  sessionUri: string,
+  file: File,
+  offset: number,
+  totalSize: number,
+  onProgress: (loadedBytes: number, speedBps: number, etaSeconds: number | null) => void
+): Promise<{ ok: boolean; status: number; fileId?: string; aborted?: boolean }> {
+  return new Promise(resolve => {
+    const xhr = new XMLHttpRequest();
+    currentXhr = xhr;
+    const slice = offset === 0 ? file : file.slice(offset, totalSize);
+    const startMs = performance.now();
+    let smoothedSpeed = 0;
+    let lastLoaded = 0;
+    let lastEmitMs = 0;
+
+    xhr.open('PUT', sessionUri, true);
+    xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+    if (offset > 0) {
+      xhr.setRequestHeader('Content-Range', `bytes ${offset}-${totalSize - 1}/${totalSize}`);
+    }
+
+    xhr.upload.onprogress = ev => {
+      if (!ev.lengthComputable && ev.loaded <= 0) return;
+      const now = performance.now();
+      const loaded = Math.min(totalSize - offset, ev.loaded);
+      const absolute = offset + loaded;
+      const elapsedSec = Math.max(0.05, (now - startMs) / 1000);
+      const avgSpeed = loaded / elapsedSec;
+      const instDelta = loaded - lastLoaded;
+      if (instDelta > 0 && now - lastEmitMs > 120) {
+        const dt = Math.max(0.05, (now - (lastEmitMs || startMs)) / 1000);
+        const instSpeed = instDelta / dt;
+        smoothedSpeed =
+          smoothedSpeed === 0 ? Math.max(avgSpeed, instSpeed * 0.5) : smoothedSpeed * 0.65 + instSpeed * 0.35;
+        lastLoaded = loaded;
+        lastEmitMs = now;
+        const remaining = Math.max(0, totalSize - absolute);
+        const eta = smoothedSpeed > 0 ? remaining / smoothedSpeed : null;
+        onProgress(absolute, smoothedSpeed, eta);
+      } else if (now - lastEmitMs > 150) {
+        lastEmitMs = now;
+        const remaining = Math.max(0, totalSize - absolute);
+        const eta = avgSpeed > 0 ? remaining / avgSpeed : null;
+        onProgress(absolute, smoothedSpeed || avgSpeed, eta);
+      }
+    };
+
+    xhr.onload = () => {
+      currentXhr = null;
+      let fileId: string | undefined;
+      if (xhr.status === 200 || xhr.status === 201) {
+        try {
+          const json = JSON.parse(xhr.responseText);
+          fileId = json?.id;
+        } catch {
+          // ignore
+        }
+        resolve({ ok: true, status: xhr.status, fileId });
+      } else {
+        resolve({ ok: false, status: xhr.status });
+      }
+    };
+
+    xhr.onerror = () => {
+      currentXhr = null;
+      resolve({ ok: false, status: 0 });
+    };
+
+    xhr.onabort = () => {
+      currentXhr = null;
+      resolve({ ok: false, status: 0, aborted: true });
+    };
+
+    xhr.send(slice);
+  });
+}
+
 self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
   const msg = event.data;
 
   if (msg.type === 'pause') {
     isPaused = true;
     currentAbort?.abort();
+    currentXhr?.abort();
     return;
   }
 
@@ -224,6 +306,68 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
 
     const startedAt = performance.now();
     let smoothedSpeed = 0;
+
+    // Zero-Pause Continuous Stream path (eliminates stop-and-go chunk latency stalls)
+    if (totalSize - offset <= MAX_SINGLE_STREAM_BYTES) {
+      const streamRes = await streamPutWithXhr(
+        sessionUri,
+        file,
+        offset,
+        totalSize,
+        (absoluteBytes, spd, eta) => {
+          smoothedSpeed = spd;
+          self.postMessage({
+            type: 'progress',
+            uploadedBytes: absoluteBytes,
+            speedBps: spd,
+            chunkBytes: totalSize,
+            etaSeconds: eta,
+          });
+        }
+      );
+
+      if (streamRes.ok) {
+        const totalElapsed = Math.max(0.05, (performance.now() - startedAt) / 1000);
+        const avgFinalSpeed = (totalSize - offset) / totalElapsed;
+        self.postMessage({
+          type: 'completed',
+          uploadedBytes: totalSize,
+          speedBps: avgFinalSpeed,
+          chunkBytes: totalSize,
+          fileId: streamRes.fileId,
+        });
+        return;
+      }
+
+      if (streamRes.status === 404 || streamRes.status === 410) {
+        self.postMessage({
+          type: 'session_expired',
+          error: 'Upload session expired. Starting a fresh session.',
+        });
+        return;
+      }
+
+      // On pause or transient drop, query Google Drive's exact byte offset and resume seamlessly
+      const serverOffset = await probeServerOffset(sessionUri, totalSize);
+      if (serverOffset === totalSize) {
+        const totalElapsed = Math.max(0.05, (performance.now() - startedAt) / 1000);
+        self.postMessage({
+          type: 'completed',
+          uploadedBytes: totalSize,
+          speedBps: (totalSize - offset) / totalElapsed,
+          chunkBytes: totalSize,
+        });
+        return;
+      }
+      if (serverOffset !== null) {
+        offset = serverOffset;
+      }
+      if (isPaused || streamRes.aborted) {
+        self.postMessage({ type: 'paused', uploadedBytes: offset, chunkBytes: chunkSize });
+        return;
+      }
+      // Otherwise fall straight through into resilient adaptive chunking loop below
+    }
 
     while (offset < totalSize) {
       if (isPaused) {

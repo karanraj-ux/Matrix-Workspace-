@@ -46,6 +46,16 @@ export interface SealedCapabilityPayload {
   blockDuplicates?: boolean;
   /** Ask senders for their name and prepend it to uploaded filenames */
   requireSenderName?: boolean;
+  /** Automatically organize uploads into SenderName - YYYY-MM-DD subfolders */
+  autoSubfolder?: boolean;
+  /** Show an optional message/note field alongside file uploads */
+  askSenderNote?: boolean;
+  /** Auto-trash schedule in hours for uploaded files (tagged in Drive appProperties) */
+  autoTrashHours?: number | null;
+  /** Optional lowercase file extension allowlist (e.g. ["pdf","png"]) */
+  allowedExtensions?: string[];
+  /** Optional plain-text thank-you message shown after upload/note completes */
+  thankYouMessage?: string;
 }
 
 export function isPersistentKeyConfigured(): boolean {
@@ -141,6 +151,46 @@ export function sanitizeSenderPrefix(raw: unknown): string {
     .replace(/[^a-zA-Z0-9._-]/g, '')
     .replace(/^_+|_+$/g, '')
     .slice(0, 40);
+}
+
+export function normalizeAllowedExtensions(raw: unknown): string[] {
+  const parts = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+    ? raw.split(/[\s,;]+/)
+    : [];
+  const seen = new Set<string>();
+  for (const item of parts) {
+    if (typeof item !== 'string') continue;
+    const cleaned = item.trim().toLowerCase().replace(/^\.+/, '');
+    if (/^[a-z0-9]{1,10}$/.test(cleaned)) {
+      seen.add(cleaned);
+    }
+    if (seen.size >= 20) break;
+  }
+  return Array.from(seen);
+}
+
+export function isAllowedFilenameExtension(
+  fileName: unknown,
+  allowedExtensions: string[] | undefined
+): boolean {
+  if (!allowedExtensions || allowedExtensions.length === 0) return true;
+  if (typeof fileName !== 'string') return false;
+  const base = fileName.split(/[/\\]/).pop() || '';
+  const dotIdx = base.lastIndexOf('.');
+  if (dotIdx <= 0 || dotIdx === base.length - 1) return false;
+  const ext = base.slice(dotIdx + 1).toLowerCase();
+  return allowedExtensions.includes(ext);
+}
+
+export function sanitizeThankYouMessage(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .trim()
+    .slice(0, 240);
 }
 
 export function isCapabilityExpired(cap: SealedCapabilityPayload): boolean {
@@ -364,15 +414,69 @@ export async function checkLinkNotRevoked(accessToken: string, linkId: string, t
   }
 }
 
+export async function ensureSenderSubfolder(
+  accessToken: string,
+  parentFolderId: string,
+  senderPrefix: string
+): Promise<{ id: string; name: string }> {
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  const safeSender = sanitizeSenderPrefix(senderPrefix).replace(/_/g, ' ').trim();
+  const folderName = (safeSender ? `${safeSender} - ${dateStamp}` : `Drop - ${dateStamp}`).slice(0, 72);
+  const escaped = folderName.replace(/['\\]/g, '');
+
+  try {
+    const q = encodeURIComponent(
+      `'${parentFolderId}' in parents and name = '${escaped}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
+    );
+    const searchRes = await fetch(
+      `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=1`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    if (searchRes.ok) {
+      const data = (await searchRes.json()) as { files?: Array<{ id: string; name: string }> };
+      if (data.files?.[0]?.id) {
+        return { id: data.files[0].id, name: data.files[0].name };
+      }
+    }
+  } catch {
+    // fall through to create
+  }
+
+  const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,name', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      name: folderName,
+      mimeType: 'application/vnd.google-apps.folder',
+      parents: [parentFolderId],
+      appProperties: { ds_source: 'blind_drop_folder' },
+    }),
+  });
+  if (!createRes.ok) {
+    return { id: parentFolderId, name: '' };
+  }
+  const created = (await createRes.json()) as { id?: string; name?: string };
+  if (!created.id) return { id: parentFolderId, name: '' };
+  return { id: created.id, name: created.name || folderName };
+}
+
 export async function findBlindDuplicateByDigest(
   accessToken: string,
   folderId: string,
-  fastFingerprint: string
+  fastFingerprint: string,
+  linkId?: string
 ): Promise<{ exists: boolean; fileId?: string }> {
   if (!/^[a-f0-9]{16,128}$/i.test(fastFingerprint)) return { exists: false };
   try {
+    const scopeFilter =
+      linkId && isValidDriveId(linkId)
+        ? `appProperties has { key='ds_link_id' and value='${linkId}' }`
+        : `'${folderId}' in parents`;
     const q = encodeURIComponent(
-      `'${folderId}' in parents and trashed = false and appProperties has { key='ds_fp' and value='${fastFingerprint.slice(0, 64)}' }`
+      `${scopeFilter} and trashed = false and appProperties has { key='ds_fp' and value='${fastFingerprint.slice(0, 64)}' }`
     );
     const res = await fetch(
       `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id)&pageSize=1`,
@@ -391,20 +495,20 @@ export async function findBlindDuplicateByDigest(
 
 export async function countLinkUploads(
   accessToken: string,
-  folderId: string,
+  _folderId: string,
   linkId: string
 ): Promise<{ count: number; totalBytes: number }> {
-  if (!isValidDriveId(folderId) || !isValidDriveId(linkId)) {
+  if (!isValidDriveId(linkId)) {
     return { count: 0, totalBytes: 0 };
   }
   try {
     let pageToken = '';
     let count = 0;
     let totalBytes = 0;
-    // Cap traversal to 10 pages (1000 items) to stay fast & within quota
+    // Query across all subfolders created by this drop link (capped to 10 pages)
     for (let page = 0; page < 10; page++) {
       const q = encodeURIComponent(
-        `'${folderId}' in parents and trashed = false and appProperties has { key='ds_link_id' and value='${linkId}' }`
+        `trashed = false and mimeType != 'application/vnd.google-apps.folder' and appProperties has { key='ds_link_id' and value='${linkId}' }`
       );
       const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
       const res = await fetch(
@@ -439,14 +543,47 @@ export async function createDriveResumableSession(params: {
   origin: string;
   linkId?: string;
   fastFingerprint?: string;
+  expiresAt?: number | null;
+  senderName?: string;
+  senderNote?: string;
 }): Promise<string> {
-  const { accessToken, folderId, fileName, mimeType, fileSize, origin, linkId, fastFingerprint } = params;
+  const {
+    accessToken,
+    folderId,
+    fileName,
+    mimeType,
+    fileSize,
+    origin,
+    linkId,
+    fastFingerprint,
+    expiresAt,
+    senderName,
+    senderNote,
+  } = params;
   const appProperties: Record<string, string> = { ds_source: 'blind_drop' };
   if (linkId && isValidDriveId(linkId)) {
     appProperties.ds_link_id = linkId;
   }
   if (fastFingerprint && /^[a-f0-9]{16,128}$/i.test(fastFingerprint)) {
     appProperties.ds_fp = fastFingerprint.slice(0, 64);
+  }
+  if (typeof expiresAt === 'number' && expiresAt > 0) {
+    appProperties.ds_expires_at = String(Math.floor(expiresAt));
+  }
+  if (senderName) {
+    const cleanSender = sanitizeSenderPrefix(senderName).replace(/_/g, ' ').trim().slice(0, 40);
+    if (cleanSender) appProperties.ds_sender = cleanSender;
+  }
+  if (senderNote) {
+    const cleanNote = senderNote.replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+    if (cleanNote) {
+      let clipped = '';
+      for (const ch of cleanNote) {
+        if (Buffer.byteLength(clipped + ch, 'utf8') > 100) break;
+        clipped += ch;
+      }
+      if (clipped) appProperties.ds_note = clipped;
+    }
   }
 
   const res = await fetch(
@@ -486,12 +623,21 @@ export async function uploadTextNoteToDrive(params: {
   title: string;
   content: string;
   linkId?: string;
+  expiresAt?: number | null;
+  senderName?: string;
 }): Promise<{ id: string; name: string }> {
   const safeName = sanitizeFilename(`${params.title || 'drop_note'}.txt`, 'drop_note.txt');
   const boundary = 'ds_note_' + crypto.randomBytes(6).toString('hex');
   const appProperties: Record<string, string> = { ds_source: 'blind_drop_note' };
   if (params.linkId && isValidDriveId(params.linkId)) {
     appProperties.ds_link_id = params.linkId;
+  }
+  if (typeof params.expiresAt === 'number' && params.expiresAt > 0) {
+    appProperties.ds_expires_at = String(Math.floor(params.expiresAt));
+  }
+  if (params.senderName) {
+    const cleanSender = sanitizeSenderPrefix(params.senderName).replace(/_/g, ' ').trim().slice(0, 40);
+    if (cleanSender) appProperties.ds_sender = cleanSender;
   }
   const metadata = JSON.stringify({
     name: safeName,

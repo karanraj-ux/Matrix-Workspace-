@@ -4,7 +4,9 @@ import {
   isOfflineOAuthConfigured,
   isPersistentKeyConfigured,
   isValidDriveId,
+  normalizeAllowedExtensions,
   sanitizeFilename,
+  sanitizeThankYouMessage,
   sealCapability,
 } from '../../lib/dropProtocol.js';
 
@@ -30,6 +32,11 @@ export default async function handler(req: any, res: any) {
       maxTotalBytes,
       blockDuplicates,
       requireSenderName,
+      autoSubfolder,
+      askSenderNote,
+      autoTrashHours,
+      allowedExtensions,
+      thankYouMessage,
     } = body;
 
     if (!isValidDriveId(folderId)) {
@@ -99,6 +106,19 @@ export default async function handler(req: any, res: any) {
 
     const safeBlockDuplicates = blockDuplicates !== false;
     const safeRequireSenderName = Boolean(requireSenderName);
+    const safeAutoSubfolder = Boolean(autoSubfolder);
+    const safeAskSenderNote = Boolean(askSenderNote);
+
+    let safeAutoTrashHours: number | null = null;
+    if (autoTrashHours !== undefined && autoTrashHours !== null && autoTrashHours !== '') {
+      const parsedHours = Number(autoTrashHours);
+      if (Number.isFinite(parsedHours) && parsedHours >= 1 && parsedHours <= 8760) {
+        safeAutoTrashHours = Math.floor(parsedHours);
+      }
+    }
+
+    const safeAllowedExtensions = normalizeAllowedExtensions(allowedExtensions);
+    const safeThankYouMessage = sanitizeThankYouMessage(thankYouMessage);
 
     const id = 'dl_' + crypto.randomBytes(8).toString('hex');
     const cleanLabel = sanitizeFilename(label || folderMeta.name || 'Blind Drop', 'Blind Drop').slice(0, 80);
@@ -123,6 +143,11 @@ export default async function handler(req: any, res: any) {
       maxTotalBytes: safeMaxTotalBytes,
       blockDuplicates: safeBlockDuplicates,
       requireSenderName: safeRequireSenderName,
+      autoSubfolder: safeAutoSubfolder,
+      askSenderNote: safeAskSenderNote,
+      autoTrashHours: safeAutoTrashHours,
+      allowedExtensions: safeAllowedExtensions.length > 0 ? safeAllowedExtensions : undefined,
+      thankYouMessage: safeThankYouMessage || undefined,
     });
 
     return res.status(200).json({
@@ -142,6 +167,11 @@ export default async function handler(req: any, res: any) {
       maxTotalBytes: safeMaxTotalBytes,
       blockDuplicates: safeBlockDuplicates,
       requireSenderName: safeRequireSenderName,
+      autoSubfolder: safeAutoSubfolder,
+      askSenderNote: safeAskSenderNote,
+      autoTrashHours: safeAutoTrashHours,
+      allowedExtensions: safeAllowedExtensions,
+      thankYouMessage: safeThankYouMessage,
     });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to create drop link' });

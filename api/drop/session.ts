@@ -3,14 +3,17 @@ import {
   checkRateLimit,
   countLinkUploads,
   createDriveResumableSession,
+  ensureSenderSubfolder,
   findBlindDuplicateByDigest,
   hasBlockedExecutableSignature,
   isAllowedCallerOrigin,
+  isAllowedFilenameExtension,
   isCapabilityExpired,
   resolveOwnerAccessToken,
   sanitizeFilename,
   sanitizeSenderPrefix,
   unsealCapability,
+  uploadTextNoteToDrive,
   verifyPasscode,
   verifyPowSolution,
 } from '../../lib/dropProtocol.js';
@@ -32,6 +35,7 @@ export default async function handler(req: any, res: any) {
       pow,
       passcode,
       senderName,
+      senderNote,
     } = body;
 
     const cap = unsealCapability(typeof token === 'string' ? token : '');
@@ -74,9 +78,27 @@ export default async function handler(req: any, res: any) {
       return res.status(400).json({ error: 'Unsupported browser origin for direct upload.' });
     }
 
-    // Reject spoofed executable magic-byte headers
-    if (hasBlockedExecutableSignature(headerHex)) {
+    // Reject spoofed executable magic-byte headers or executable MIME hints
+    const BLOCKED_MIMES = new Set([
+      'application/x-msdownload',
+      'application/x-msdos-program',
+      'application/x-executable',
+      'application/x-dosexec',
+      'application/x-sh',
+    ]);
+    const normalizedMime = typeof mimeType === 'string' ? mimeType.split(';')[0].trim().toLowerCase() : '';
+    if (hasBlockedExecutableSignature(headerHex) || BLOCKED_MIMES.has(normalizedMime)) {
       return res.status(400).json({ error: 'Executable binaries are not permitted through this drop link.' });
+    }
+
+    // Re-validate allowed file extensions server-side before issuing a Drive session
+    if (Array.isArray(cap.allowedExtensions) && cap.allowedExtensions.length > 0) {
+      if (!isAllowedFilenameExtension(fileName, cap.allowedExtensions)) {
+        const listLabel = cap.allowedExtensions.map(ext => `.${ext}`).join(', ');
+        return res.status(400).json({
+          error: `Only ${listLabel} files are allowed on this drop link.`,
+        });
+      }
     }
 
     const senderPrefix = sanitizeSenderPrefix(senderName);
@@ -117,13 +139,46 @@ export default async function handler(req: any, res: any) {
 
     // Blind content-addressed deduplication (respects owner toggle)
     if (cap.blockDuplicates !== false && typeof fastFingerprint === 'string' && fastFingerprint.length >= 16) {
-      const dup = await findBlindDuplicateByDigest(accessToken, cap.folderId, fastFingerprint);
+      const dup = await findBlindDuplicateByDigest(accessToken, cap.folderId, fastFingerprint, cap.id);
       if (dup.exists) {
         return res.status(200).json({
           deduplicated: true,
           fileId: dup.fileId,
         });
       }
+    }
+
+    const cleanSenderNote =
+      typeof senderNote === 'string' ? senderNote.trim().slice(0, 2000) : '';
+
+    // Auto-organize into SenderName - YYYY-MM-DD subfolder when enabled
+    let targetFolderId = cap.folderId;
+    let subfolderName = '';
+    if (cap.autoSubfolder) {
+      const sub = await ensureSenderSubfolder(accessToken, cap.folderId, senderPrefix);
+      targetFolderId = sub.id;
+      subfolderName = sub.name;
+    }
+
+    const fileExpiresAt =
+      typeof cap.autoTrashHours === 'number' && cap.autoTrashHours > 0
+        ? Date.now() + cap.autoTrashHours * 3600_000
+        : null;
+
+    // Save optional full sender message alongside the uploaded file (best-effort)
+    if (cleanSenderNote && cap.askSenderNote) {
+      const header = senderPrefix ? `From: ${senderPrefix.replace(/_/g, ' ')}\n` : '';
+      const timeLine = `Sent: ${new Date().toISOString()}\n`;
+      const fileLine = `File: ${sanitizeFilename(fileName, 'uploaded_file')}\n\n`;
+      await uploadTextNoteToDrive({
+        accessToken,
+        folderId: targetFolderId,
+        title: `${senderPrefix || 'sender'}_message_${Date.now().toString(36)}`,
+        content: `${header}${timeLine}${fileLine}${cleanSenderNote}`,
+        linkId: cap.id,
+        expiresAt: fileExpiresAt,
+        senderName: senderPrefix || undefined,
+      }).catch(() => {});
     }
 
     const rawSafeName = sanitizeFilename(fileName, 'uploaded_file');
@@ -135,19 +190,23 @@ export default async function handler(req: any, res: any) {
 
     const sessionUri = await createDriveResumableSession({
       accessToken,
-      folderId: cap.folderId,
+      folderId: targetFolderId,
       fileName: finalName,
       mimeType: safeMime,
       fileSize: Math.floor(size),
       origin: safeOrigin,
       linkId: cap.id,
       fastFingerprint: typeof fastFingerprint === 'string' ? fastFingerprint : undefined,
+      expiresAt: fileExpiresAt,
+      senderName: senderPrefix || undefined,
+      senderNote: cleanSenderNote || undefined,
     });
 
     return res.status(200).json({
       deduplicated: false,
       sessionUri,
       sanitizedName: finalName,
+      subfolderName: subfolderName || undefined,
     });
   } catch (err: any) {
     const msg = String(err?.message || '');

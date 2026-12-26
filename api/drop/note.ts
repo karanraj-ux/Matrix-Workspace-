@@ -2,6 +2,7 @@ import {
   checkLinkNotRevoked,
   checkRateLimit,
   countLinkUploads,
+  ensureSenderSubfolder,
   isCapabilityExpired,
   resolveOwnerAccessToken,
   sanitizeSenderPrefix,
@@ -73,15 +74,28 @@ export default async function handler(req: any, res: any) {
       }
     }
 
+    let targetFolderId = cap.folderId;
+    if (cap.autoSubfolder) {
+      const sub = await ensureSenderSubfolder(accessToken, cap.folderId, senderPrefix);
+      targetFolderId = sub.id;
+    }
+
+    const noteExpiresAt =
+      typeof cap.autoTrashHours === 'number' && cap.autoTrashHours > 0
+        ? Date.now() + cap.autoTrashHours * 3600_000
+        : null;
+
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const baseTitle = typeof title === 'string' && title.trim() ? title.trim().slice(0, 60) : `note_${timestamp}`;
     const finalTitle = senderPrefix ? `${senderPrefix}_${baseTitle}` : baseTitle;
     const saved = await uploadTextNoteToDrive({
       accessToken,
-      folderId: cap.folderId,
+      folderId: targetFolderId,
       title: finalTitle,
       content,
       linkId: cap.id,
+      expiresAt: noteExpiresAt,
+      senderName: senderPrefix || undefined,
     });
 
     return res.status(200).json({

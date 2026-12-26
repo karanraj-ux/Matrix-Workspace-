@@ -14,6 +14,7 @@ import { ClipboardView } from './views/ClipboardView';
 import { DropLinksView } from './views/DropLinksView';
 import { PublicDropView } from './views/PublicDropView';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { StorageMeterBar } from './components/StorageMeterBar';
 
 declare global {
   interface Window {
@@ -81,6 +82,7 @@ export default function App() {
   );
   const [activeTab, setActiveTab] = useState<'clipboard' | 'drops'>('clipboard');
   const [dropsInitialSubTab, setDropsInitialSubTab] = useState<'receive' | 'devices'>('receive');
+  const [storageRefreshKey, setStorageRefreshKey] = useState(0);
   const [session, setSession] = useState<GoogleAccountSession | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [isSigningIn, setIsSigningIn] = useState(false);
@@ -506,6 +508,11 @@ export default function App() {
         </div>
       </header>
 
+      <StorageMeterBar
+        accessToken={session?.accessToken || null}
+        refreshKey={storageRefreshKey}
+      />
+
       {authError && (
         <div className="bg-amber-50 border-b border-amber-200 px-4 sm:px-6 py-2.5 flex items-center justify-between gap-3 text-xs text-amber-900">
           <span>{authError}</span>
@@ -547,6 +554,7 @@ export default function App() {
             onRecordHistory={text => engineRef.current?.recordHistory(text)}
             onUploadImage={async (blob, name) => {
               await engineRef.current?.uploadClipboardImage(blob, name);
+              setStorageRefreshKey(k => k + 1);
             }}
             onDownloadImage={imageFileId => {
               if (!engineRef.current) return Promise.reject(new Error('Sync engine not ready'));
@@ -554,11 +562,14 @@ export default function App() {
             }}
             onLoadOlderHistory={() => engineRef.current?.loadOlderHistory() || Promise.resolve(0)}
             onPinItem={text => engineRef.current?.pinItem(text)}
-            onDeleteItem={id => engineRef.current?.deleteItem(id)}
+            onDeleteItem={id => {
+              engineRef.current?.deleteItem(id);
+              setStorageRefreshKey(k => k + 1);
+            }}
             onDeleteHistoryItem={id => engineRef.current?.deleteHistoryItem(id)}
             onClearHistory={() => engineRef.current?.clearHistory()}
             onClearLive={() => engineRef.current?.clearLiveText()}
-            onSyncNow={() => engineRef.current?.syncNow()}
+            onSyncNow={() => engineRef.current?.syncNow(true)}
             onSignIn={() => handleSignIn(offlineOAuthEnabled)}
           />
         ) : (
@@ -578,9 +589,18 @@ export default function App() {
             pendingSharedFiles={pendingSharedFiles}
             onConsumeSharedFiles={() => setPendingSharedFiles([])}
             initialSubTab={dropsInitialSubTab}
-            onAddDeviceFile={meta => engineRef.current?.addDeviceFile(meta)}
-            onDeleteDeviceFile={id => engineRef.current?.deleteDeviceFile(id)}
-            onSyncNow={() => engineRef.current?.syncNow()}
+            onAddDeviceFile={meta => {
+              engineRef.current?.addDeviceFile(meta);
+              setStorageRefreshKey(k => k + 1);
+            }}
+            onRecordDeviceFileDownload={id =>
+              engineRef.current?.recordDeviceFileDownload(id) || { nextCount: 0, shouldBurn: false }
+            }
+            onDeleteDeviceFile={id => {
+              engineRef.current?.deleteDeviceFile(id);
+              setStorageRefreshKey(k => k + 1);
+            }}
+            onSyncNow={() => engineRef.current?.syncNow(true)}
             onSignIn={handleSignIn}
             onNavigateToDrop={token => navigate(`/?d=${encodeURIComponent(token)}`)}
           />

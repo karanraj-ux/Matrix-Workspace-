@@ -80,7 +80,10 @@ interface MyDevicesPanelProps {
     mimeType: string;
     folderId: string;
     autoDeleteAfterDownload?: boolean;
+    maxDownloads?: number | null;
+    expiresAt?: number | null;
   }) => void;
+  onRecordDeviceFileDownload: (id: string) => { nextCount: number; shouldBurn: boolean };
   onDeleteDeviceFile: (id: string) => void;
   onSyncNow: () => void;
 }
@@ -91,6 +94,8 @@ interface UploadTask {
   mode: 'direct' | 'multipart' | 'resumable';
   targetLabel?: string;
   autoDelete: boolean;
+  maxDownloads: number | null;
+  expiresAt: number | null;
   state: UploadProgressState;
   folderId?: string;
   sessionUri?: string;
@@ -106,9 +111,14 @@ function makeSimpleFingerprint(file: File): string {
 async function createOwnerResumableSession(
   accessToken: string,
   folderId: string,
-  file: File
+  file: File,
+  expiresAt: number | null
 ): Promise<string> {
   const mimeType = file.type || 'application/octet-stream';
+  const appProperties: Record<string, string> = { ds_source: 'device_inbox' };
+  if (typeof expiresAt === 'number' && expiresAt > 0) {
+    appProperties.ds_expires_at = String(Math.floor(expiresAt));
+  }
   const res = await fetch(
     'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,size',
     {
@@ -123,6 +133,7 @@ async function createOwnerResumableSession(
         name: file.name,
         parents: [folderId],
         mimeType,
+        appProperties,
       }),
     }
   );
@@ -145,15 +156,21 @@ async function uploadDirectMultipart(
   accessToken: string,
   folderId: string,
   file: File,
+  expiresAt: number | null,
   signal: AbortSignal
 ): Promise<{ id: string; speedBps: number }> {
   const start = performance.now();
   const mimeType = file.type || 'application/octet-stream';
   const boundary = 'ds_mp_' + Math.random().toString(36).slice(2, 12);
+  const appProperties: Record<string, string> = { ds_source: 'device_inbox' };
+  if (typeof expiresAt === 'number' && expiresAt > 0) {
+    appProperties.ds_expires_at = String(Math.floor(expiresAt));
+  }
   const metadata = JSON.stringify({
     name: file.name,
     parents: [folderId],
     mimeType,
+    appProperties,
   });
   const body = new Blob(
     [
@@ -203,10 +220,12 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
   pendingSharedFiles,
   onConsumeSharedFiles,
   onAddDeviceFile,
+  onRecordDeviceFileDownload,
   onDeleteDeviceFile,
   onSyncNow,
 }) => {
-  const [autoDeleteAfterDownload, setAutoDeleteAfterDownload] = useState(false);
+  const [burnLimit, setBurnLimit] = useState<string>('');
+  const [expireHours, setExpireHours] = useState<string>('');
   const [isDragging, setIsDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -247,8 +266,23 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
 
   const getInboxFolderId = async (): Promise<string> => {
     if (cachedFolderIdRef.current) return cachedFolderIdRef.current;
+    const cacheKey = `ds_inbox_folder_${session.email}`;
+    try {
+      const saved = localStorage.getItem(cacheKey);
+      if (saved && /^[a-zA-Z0-9_-]{6,200}$/.test(saved)) {
+        cachedFolderIdRef.current = saved;
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
     const folder = await ensureDropFolder(session.accessToken, INBOX_FOLDER_NAME);
     cachedFolderIdRef.current = folder.id;
+    try {
+      localStorage.setItem(cacheKey, folder.id);
+    } catch {
+      // ignore storage errors
+    }
     return folder.id;
   };
 
@@ -272,7 +306,9 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
     startOffset: number,
     journalKey: string,
     folderId: string,
-    autoDelete: boolean
+    autoDelete: boolean,
+    maxDownloads: number | null,
+    expiresAt: number | null
   ) => {
     const initialChunkBytes = chooseInitialChunkBytes(file.size);
     const worker = new Worker(new URL('../workers/uploadWorker.ts', import.meta.url), {
@@ -345,8 +381,8 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
         worker.terminate();
         await removeJournalEntry(journalKey);
         try {
-          const freshUri = await createOwnerResumableSession(session.accessToken, folderId, file);
-          launchWorkerForTask(taskId, file, freshUri, 0, journalKey, folderId, autoDelete);
+          const freshUri = await createOwnerResumableSession(session.accessToken, folderId, file, expiresAt);
+          launchWorkerForTask(taskId, file, freshUri, 0, journalKey, folderId, autoDelete, maxDownloads, expiresAt);
         } catch (err) {
           patchTask(taskId, t => ({
             ...t,
@@ -387,6 +423,8 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
             mimeType: file.type || 'application/octet-stream',
             folderId,
             autoDeleteAfterDownload: autoDelete,
+            maxDownloads,
+            expiresAt,
           });
         }
         pumpQueue();
@@ -525,7 +563,7 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
           abortController: ac,
           state: { ...t.state, status: 'uploading', message: 'Fast direct upload' },
         }));
-        const result = await uploadDirectMultipart(session.accessToken, folderId, task.file, ac.signal);
+        const result = await uploadDirectMultipart(session.accessToken, folderId, task.file, task.expiresAt, ac.signal);
         patchTask(task.id, t => ({
           ...t,
           abortController: null,
@@ -546,6 +584,8 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
           mimeType: task.file.type || 'application/octet-stream',
           folderId,
           autoDeleteAfterDownload: task.autoDelete,
+          maxDownloads: task.maxDownloads,
+          expiresAt: task.expiresAt,
         });
         pumpQueue();
         return;
@@ -558,7 +598,7 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
       let startOffset = existing?.uploadedBytes || 0;
 
       if (!sessionUri) {
-        sessionUri = await createOwnerResumableSession(session.accessToken, folderId, task.file);
+        sessionUri = await createOwnerResumableSession(session.accessToken, folderId, task.file, task.expiresAt);
         startOffset = 0;
         await saveJournalEntry({
           key: journalKey,
@@ -580,7 +620,9 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
         startOffset,
         journalKey,
         folderId,
-        task.autoDelete
+        task.autoDelete,
+        task.maxDownloads,
+        task.expiresAt
       );
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -588,13 +630,22 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
         pumpQueue();
         return;
       }
+      const errMsg = err instanceof Error ? err.message : 'Could not start upload';
+      if (errMsg.includes('(404)')) {
+        cachedFolderIdRef.current = null;
+        try {
+          localStorage.removeItem(`ds_inbox_folder_${session.email}`);
+        } catch {
+          // ignore
+        }
+      }
       patchTask(task.id, t => ({
         ...t,
         abortController: null,
         state: {
           ...t.state,
           status: 'error',
-          message: err instanceof Error ? err.message : 'Could not start upload',
+          message: errMsg,
         },
       }));
       pumpQueue();
@@ -613,6 +664,8 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
     }
     if (valid.length === 0) return;
 
+    const parsedBurn = burnLimit ? Number(burnLimit) : null;
+    const parsedExpire = expireHours ? Date.now() + Number(expireHours) * 3600_000 : null;
     const peerOnline = onlineDevicesRef.current.length > 0;
     const newTasks: UploadTask[] = valid.map(file => {
       const tryDirect = peerOnline && file.size <= MAX_DIRECT_BYTES;
@@ -623,7 +676,9 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
         file,
         mode,
         targetLabel: tryDirect ? onlineDevicesRef.current[0].deviceLabel : undefined,
-        autoDelete: autoDeleteAfterDownload,
+        autoDelete: parsedBurn === 1,
+        maxDownloads: parsedBurn,
+        expiresAt: parsedExpire,
         state: {
           status: 'verifying', // queued state until pumpQueue starts it
           fileName: file.name,
@@ -663,7 +718,9 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
           task.state.uploadedBytes,
           task.journalKey,
           task.folderId,
-          task.autoDelete
+          task.autoDelete,
+          task.maxDownloads,
+          task.expiresAt
         );
       } else {
         patchTask(task.id, t => ({ ...t, state: { ...t.state, status: 'verifying', message: 'Queued' } }));
@@ -769,10 +826,20 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
         setDownloadProgress(100);
       }
 
-      if (file.autoDeleteAfterDownload) {
-        await deleteFromDrive(file.driveFileId).catch(() => {});
-        onDeleteDeviceFile(file.id);
-        setNotice(`Downloaded "${file.name}" and cleaned up from Google Drive.`);
+      const maxLimit = file.maxDownloads ?? (file.autoDeleteAfterDownload ? 1 : null);
+      if (maxLimit) {
+        const { nextCount, shouldBurn } = onRecordDeviceFileDownload(file.id);
+        if (shouldBurn) {
+          await deleteFromDrive(file.driveFileId).catch(() => {});
+          onDeleteDeviceFile(file.id);
+          setNotice(
+            `Downloaded "${file.name}" (${nextCount}/${maxLimit}) — automatically removed from Drive.`
+          );
+        } else {
+          setNotice(
+            `Downloaded "${file.name}" (${nextCount} of ${maxLimit} downloads used).`
+          );
+        }
       } else {
         setNotice(`Downloaded "${file.name}".`);
       }
@@ -850,15 +917,30 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
                 : 'Files automatically move at top speed across your laptop and phone with crash-safe resume.'}
             </p>
           </div>
-          <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none whitespace-nowrap shrink-0">
-            <input
-              type="checkbox"
-              checked={autoDeleteAfterDownload}
-              onChange={e => setAutoDeleteAfterDownload(e.target.checked)}
-              className="w-4 h-4 rounded border-slate-300 text-blue-700"
-            />
-            <span>Delete after download</span>
-          </label>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <select
+              aria-label="Burn after downloads"
+              value={burnLimit}
+              onChange={e => setBurnLimit(e.target.value)}
+              className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-700 min-h-[34px]"
+            >
+              <option value="">Keep after download</option>
+              <option value="1">Burn after 1 download</option>
+              <option value="3">Burn after 3 downloads</option>
+              <option value="5">Burn after 5 downloads</option>
+            </select>
+            <select
+              aria-label="Auto-trash schedule"
+              value={expireHours}
+              onChange={e => setExpireHours(e.target.value)}
+              className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-700 min-h-[34px]"
+            >
+              <option value="">No expiry</option>
+              <option value="24">Auto-trash in 24h</option>
+              <option value="168">Auto-trash in 7d</option>
+              <option value="720">Auto-trash in 30d</option>
+            </select>
+          </div>
         </div>
 
         <input
@@ -939,6 +1021,8 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
                               : 'Fast device transfer'
                             : task.mode === 'multipart'
                             ? 'DriveShield Inbox'
+                            : state.chunkBytes >= state.fileSize
+                            ? 'DriveShield Inbox · Continuous stream'
                             : `DriveShield Inbox · ${formatBytes(state.chunkBytes)} chunk`}
                         </span>
                         {state.status === 'verifying' && (
@@ -1191,10 +1275,22 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
                       <span className="font-mono text-slate-600">
                         {formatExactTimestamp(file.createdAt)}
                       </span>
-                      {file.autoDeleteAfterDownload && (
+                      {(file.maxDownloads || file.autoDeleteAfterDownload) && (
                         <>
                           <span aria-hidden="true">·</span>
-                          <span className="text-amber-800">Auto-delete after download</span>
+                          <span className="text-amber-800">
+                            Burn {file.downloadCount || 0}/{file.maxDownloads || 1} downloads
+                          </span>
+                        </>
+                      )}
+                      {file.expiresAt && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className={Date.now() >= file.expiresAt ? 'text-red-700' : 'text-slate-600'}>
+                            {Date.now() >= file.expiresAt
+                              ? 'Expired'
+                              : `Expires ${formatExactTimestamp(file.expiresAt)}`}
+                          </span>
                         </>
                       )}
                     </div>

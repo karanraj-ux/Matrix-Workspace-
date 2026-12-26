@@ -69,6 +69,11 @@ export default async function handler(req: any, res: any) {
       maxTotalBytes: cap.maxTotalBytes ?? null,
       blockDuplicates: cap.blockDuplicates !== false,
       requireSenderName: Boolean(cap.requireSenderName),
+      autoSubfolder: Boolean(cap.autoSubfolder),
+      askSenderNote: Boolean(cap.askSenderNote),
+      autoTrashHours: cap.autoTrashHours ?? null,
+      allowedExtensions: Array.isArray(cap.allowedExtensions) ? cap.allowedExtensions : [],
+      thankYouMessage: typeof cap.thankYouMessage === 'string' ? cap.thankYouMessage : '',
       usage: usage || null,
       challenge,
     });

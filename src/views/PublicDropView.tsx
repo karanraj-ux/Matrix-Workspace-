@@ -33,6 +33,11 @@ interface PublicDropMeta {
   maxTotalBytes?: number | null;
   blockDuplicates?: boolean;
   requireSenderName?: boolean;
+  autoSubfolder?: boolean;
+  askSenderNote?: boolean;
+  autoTrashHours?: number | null;
+  allowedExtensions?: string[];
+  thankYouMessage?: string;
   usage?: { count: number; totalBytes: number } | null;
   challenge: {
     nonce: string;
@@ -74,6 +79,7 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
   // Optional link protection & naming fields
   const [passcode, setPasscode] = useState('');
   const [senderName, setSenderName] = useState('');
+  const [senderNote, setSenderNote] = useState('');
 
   // Note state
   const [noteTitle, setNoteTitle] = useState('');
@@ -155,6 +161,23 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
         message: `File exceeds the ${formatBytes(meta.maxBytes)} limit for this link.`,
       }));
       return;
+    }
+
+    if (Array.isArray(meta.allowedExtensions) && meta.allowedExtensions.length > 0) {
+      const base = file.name.split(/[/\\]/).pop() || '';
+      const dotIdx = base.lastIndexOf('.');
+      const ext = dotIdx > 0 && dotIdx < base.length - 1 ? base.slice(dotIdx + 1).toLowerCase() : '';
+      if (!ext || !meta.allowedExtensions.includes(ext)) {
+        const listLabel = meta.allowedExtensions.map(item => `.${item}`).join(', ');
+        setUpload(prev => ({
+          ...prev,
+          status: 'error',
+          fileName: file.name,
+          fileSize: file.size,
+          message: `Only ${listLabel} files are allowed on this link.`,
+        }));
+        return;
+      }
     }
 
     if (meta.requiresPasscode && !passcode.trim()) {
@@ -282,7 +305,8 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
               fastFingerprint: fingerprint,
               pow: { ...activeMeta.challenge, solution: powSolution },
               passcode: meta.requiresPasscode ? passcode : undefined,
-              senderName: meta.requireSenderName ? senderName.trim() : undefined,
+              senderName: senderName.trim() || undefined,
+              senderNote: meta.askSenderNote && senderNote.trim() ? senderNote.trim() : undefined,
             }),
           });
           const data = await res.json();
@@ -485,7 +509,7 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
           content: noteContent,
           pow: { ...activeMeta.challenge, solution: powSolution },
           passcode: meta.requiresPasscode ? passcode : undefined,
-          senderName: meta.requireSenderName ? senderName.trim() : undefined,
+          senderName: senderName.trim() || undefined,
         }),
       });
       const data = await res.json();
@@ -548,39 +572,60 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
                 {meta.maxFiles
                   ? ` · ${Math.max(0, meta.maxFiles - (meta.usage?.count || 0))} of ${meta.maxFiles} left`
                   : ''}
+                {Array.isArray(meta.allowedExtensions) && meta.allowedExtensions.length > 0
+                  ? ` · Allowed: ${meta.allowedExtensions.map(ext => ext.toUpperCase()).join(', ')}`
+                  : ''}
                 {' · You cannot view other files'}
               </p>
             </div>
 
-            {(meta.requiresPasscode || meta.requireSenderName) && (
-              <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                {meta.requiresPasscode && (
+            {(meta.requiresPasscode || meta.requireSenderName || meta.autoSubfolder || meta.askSenderNote) && (
+              <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-3.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  {meta.requiresPasscode && (
+                    <div className="space-y-1.5">
+                      <label htmlFor="drop-passcode" className="text-xs font-medium text-slate-700 block">
+                        Link passcode
+                      </label>
+                      <input
+                        id="drop-passcode"
+                        type="password"
+                        value={passcode}
+                        onChange={e => setPasscode(e.target.value)}
+                        placeholder="Enter passcode from owner"
+                        className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[40px]"
+                      />
+                    </div>
+                  )}
+                  {(meta.requireSenderName || meta.autoSubfolder) && (
+                    <div className="space-y-1.5">
+                      <label htmlFor="drop-sender-name" className="text-xs font-medium text-slate-700 block">
+                        Your name {meta.requireSenderName ? '(required)' : '(optional)'}
+                      </label>
+                      <input
+                        id="drop-sender-name"
+                        type="text"
+                        value={senderName}
+                        onChange={e => setSenderName(e.target.value)}
+                        maxLength={40}
+                        placeholder={meta.autoSubfolder ? 'Used to organize your folder' : 'Added before filename'}
+                        className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[40px]"
+                      />
+                    </div>
+                  )}
+                </div>
+                {meta.askSenderNote && (
                   <div className="space-y-1.5">
-                    <label htmlFor="drop-passcode" className="text-xs font-medium text-slate-700 block">
-                      Link passcode
+                    <label htmlFor="drop-sender-note" className="text-xs font-medium text-slate-700 block">
+                      Note for owner (optional)
                     </label>
                     <input
-                      id="drop-passcode"
-                      type="password"
-                      value={passcode}
-                      onChange={e => setPasscode(e.target.value)}
-                      placeholder="Enter passcode from owner"
-                      className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[40px]"
-                    />
-                  </div>
-                )}
-                {meta.requireSenderName && (
-                  <div className="space-y-1.5">
-                    <label htmlFor="drop-sender-name" className="text-xs font-medium text-slate-700 block">
-                      Your name
-                    </label>
-                    <input
-                      id="drop-sender-name"
+                      id="drop-sender-note"
                       type="text"
-                      value={senderName}
-                      onChange={e => setSenderName(e.target.value)}
-                      maxLength={40}
-                      placeholder="Added before filename"
+                      value={senderNote}
+                      onChange={e => setSenderNote(e.target.value)}
+                      maxLength={500}
+                      placeholder="Short context about what you are sending"
                       className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[40px]"
                     />
                   </div>
@@ -625,6 +670,11 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
               <input
                 ref={fileInputRef}
                 type="file"
+                accept={
+                  Array.isArray(meta.allowedExtensions) && meta.allowedExtensions.length > 0
+                    ? meta.allowedExtensions.map(ext => `.${ext}`).join(',')
+                    : undefined
+                }
                 className="hidden"
                 onChange={e => {
                   const chosen = e.target.files?.[0];
@@ -703,7 +753,11 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 font-mono tabular-nums">
                     {upload.speedBps > 0 && <span>{formatSpeed(upload.speedBps)}</span>}
                     {upload.speedBps > 0 && <span aria-hidden="true">·</span>}
-                    <span>Chunk {formatBytes(upload.chunkBytes)}</span>
+                    <span>
+                      {upload.chunkBytes >= upload.fileSize
+                        ? 'Continuous stream'
+                        : `Chunk ${formatBytes(upload.chunkBytes)}`}
+                    </span>
                     {upload.etaSeconds !== null && (
                       <>
                         <span aria-hidden="true">·</span>
@@ -725,6 +779,11 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
                     <p className="text-sm text-slate-600 tabular-nums">
                       {upload.fileName} · {formatBytes(upload.fileSize)}
                     </p>
+                    {meta.thankYouMessage && (
+                      <p className="text-sm text-slate-700 max-w-md mx-auto pt-1 leading-relaxed">
+                        {meta.thankYouMessage}
+                      </p>
+                    )}
                     {upload.sha256 && (
                       <p className="text-xs text-slate-500 font-mono tabular-nums">
                         Ref: {upload.sha256}
@@ -792,6 +851,11 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
                     <span className="text-xs font-medium text-emerald-700">Saved to Drive</span>
                   )}
                 </div>
+                {noteStatus === 'sent' && meta.thankYouMessage && (
+                  <p className="text-xs text-emerald-800 leading-relaxed">
+                    {meta.thankYouMessage}
+                  </p>
+                )}
                 <input
                   type="text"
                   value={noteTitle}

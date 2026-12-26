@@ -16,8 +16,8 @@ const IMAGE_PREFIX = 'driveshield_img_';
 const DEVICE_ID_KEY = 'driveshield_device_id_v1';
 const LOCAL_CACHE_KEY = 'driveshield_clip_cache_v1';
 const MAX_LOCAL_TOMBSTONES = 40;
-const ONLINE_WINDOW_MS = 35_000;
-const HEARTBEAT_INTERVAL_MS = 20_000;
+const ONLINE_WINDOW_MS = 75_000;
+const HEARTBEAT_INTERVAL_MS = 45_000;
 const SIGNAL_MAX_AGE_MS = 60_000;
 
 // ---------------------------------------------------------------------------
@@ -432,6 +432,8 @@ export class DriveClipboardEngine {
   private isDestroyed = false;
   private isWriting = false;
   private hasPendingWrite = false;
+  private hasUserDirtyWrite = false;
+  private lastHeartbeatAt = 0;
   private lastActivityAt = Date.now();
   private onUpdate: (snapshot: DriveClipboardSnapshot) => void;
   private status: SyncStatusState = {
@@ -468,6 +470,7 @@ export class DriveClipboardEngine {
     this.accessToken = accessToken;
     this.isDestroyed = false;
     this.lastActivityAt = Date.now();
+    this.lastHeartbeatAt = Date.now();
     this.localRegister = {
       ...this.localRegister,
       deviceLabel: this.deviceLabel,
@@ -484,7 +487,7 @@ export class DriveClipboardEngine {
   updateToken(accessToken: string): void {
     this.accessToken = accessToken;
     if (!this.isDestroyed) {
-      this.syncNow().catch(err => this.handleError(err));
+      this.syncNow(false).catch(err => this.handleError(err));
     }
   }
 
@@ -710,7 +713,7 @@ export class DriveClipboardEngine {
       lastSeenAt: Date.now(),
       updatedAt: Date.now(),
     };
-    this.scheduleWrite(40);
+    this.scheduleWrite(40, true);
   }
 
   async loadOlderHistory(): Promise<number> {
@@ -1036,10 +1039,18 @@ export class DriveClipboardEngine {
     mimeType: string;
     folderId: string;
     autoDeleteAfterDownload?: boolean;
+    maxDownloads?: number | null;
+    expiresAt?: number | null;
   }): DeviceDropFileItem {
     this.lastActivityAt = Date.now();
     const id = 'f_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
     const hlc = tickHlc(this.getLatestHlc(), this.deviceId);
+    const normalizedMax =
+      typeof meta.maxDownloads === 'number' && meta.maxDownloads > 0
+        ? Math.floor(meta.maxDownloads)
+        : meta.autoDeleteAfterDownload
+        ? 1
+        : null;
     const record: DeviceDropFileItem = {
       id,
       driveFileId: meta.driveFileId,
@@ -1052,7 +1063,10 @@ export class DriveClipboardEngine {
       hlc,
       createdAt: Date.now(),
       deleted: false,
-      autoDeleteAfterDownload: Boolean(meta.autoDeleteAfterDownload),
+      autoDeleteAfterDownload: Boolean(normalizedMax === 1 || meta.autoDeleteAfterDownload),
+      maxDownloads: normalizedMax,
+      downloadCount: 0,
+      expiresAt: typeof meta.expiresAt === 'number' && meta.expiresAt > 0 ? meta.expiresAt : null,
     };
     this.localRegister = {
       ...this.localRegister,
@@ -1064,6 +1078,33 @@ export class DriveClipboardEngine {
     this.emit();
     this.scheduleWrite(120);
     return record;
+  }
+
+  recordDeviceFileDownload(id: string): { nextCount: number; shouldBurn: boolean } {
+    this.lastActivityAt = Date.now();
+    const existing = this.buildSnapshot().deviceFiles.find(f => f.id === id);
+    if (!existing) return { nextCount: 0, shouldBurn: false };
+    const nextCount = (existing.downloadCount || 0) + 1;
+    const maxLimit = existing.maxDownloads ?? (existing.autoDeleteAfterDownload ? 1 : null);
+    const shouldBurn = Boolean(maxLimit && nextCount >= maxLimit);
+    if (!shouldBurn) {
+      const hlc = tickHlc(existing.hlc || this.getLatestHlc(), this.deviceId);
+      const updated: DeviceDropFileItem = {
+        ...existing,
+        downloadCount: nextCount,
+        hlc,
+      };
+      this.localRegister = {
+        ...this.localRegister,
+        deviceLabel: this.deviceLabel,
+        deviceFiles: { ...(this.localRegister.deviceFiles || {}), [id]: updated },
+        updatedAt: Date.now(),
+      };
+      saveLocalRegisterCache(this.localRegister);
+      this.emit();
+      this.scheduleWrite(120);
+    }
+    return { nextCount, shouldBurn };
   }
 
   deleteDeviceFile(id: string): void {
@@ -1103,15 +1144,19 @@ export class DriveClipboardEngine {
     this.setLiveText('');
   }
 
-  async syncNow(): Promise<void> {
+  async syncNow(userInitiated = true): Promise<void> {
     if (!this.accessToken || this.isDestroyed) return;
     if (!this.startPageToken) {
       await this.bootstrap();
       return;
     }
-    await this.pollChanges();
+    if (userInitiated) {
+      this.status = { ...this.status, phase: 'syncing', error: undefined };
+      this.emit();
+    }
+    await this.pollChanges(userInitiated);
     if (this.hasPendingWrite) {
-      await this.flushWrite();
+      await this.flushWrite(!userInitiated);
     }
   }
 
@@ -1124,8 +1169,11 @@ export class DriveClipboardEngine {
     if (document.visibilityState === 'visible') {
       this.lastActivityAt = Date.now();
       if (this.pollTimer) clearTimeout(this.pollTimer);
-      this.sendHeartbeat();
-      this.syncNow().catch(err => this.handleError(err));
+      // Silently refresh remote changes on focus; send heartbeat only if stale (>30s)
+      if (Date.now() - this.lastHeartbeatAt > 30_000) {
+        this.sendHeartbeat();
+      }
+      this.syncNow(false).catch(err => this.handleError(err));
       this.scheduleNextPoll();
       this.scheduleNextHeartbeat();
     } else {
@@ -1143,13 +1191,14 @@ export class DriveClipboardEngine {
   private sendHeartbeat(): void {
     if (this.isDestroyed || !this.accessToken) return;
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    this.lastHeartbeatAt = Date.now();
     this.localRegister = {
       ...this.localRegister,
       deviceLabel: this.deviceLabel,
       directSignals: pruneSignalsMap(this.localRegister.directSignals),
       lastSeenAt: Date.now(),
     };
-    this.scheduleWrite(120);
+    this.scheduleWrite(120, true);
   }
 
   private scheduleNextHeartbeat(): void {
@@ -1296,7 +1345,7 @@ export class DriveClipboardEngine {
     );
 
     // Ensure our own register exists on Drive and advertise presence for fast device transfer
-    await this.flushWrite();
+    await this.flushWrite(false);
 
     this.status = {
       phase: 'synced',
@@ -1322,7 +1371,7 @@ export class DriveClipboardEngine {
     }
   }
 
-  private async pollChanges(): Promise<void> {
+  private async pollChanges(userInitiated = false): Promise<void> {
     if (!this.startPageToken || !this.accessToken || this.isDestroyed) return;
     let pageToken = this.startPageToken;
     let sawRemoteChange = false;
@@ -1380,34 +1429,52 @@ export class DriveClipboardEngine {
     if (sawRemoteChange) {
       this.lastActivityAt = Date.now();
     }
+    const prevPhase = this.status.phase;
+    const prevDevices = this.status.activeDevices;
+    const nextDevices = this.buildSnapshot().activeDevices;
     this.status = {
       phase: 'synced',
       lastSyncedAt: Date.now(),
-      activeDevices: this.buildSnapshot().activeDevices,
+      activeDevices: nextDevices,
       error: undefined,
     };
-    this.emit();
+    const shouldEmit =
+      sawRemoteChange ||
+      userInitiated ||
+      prevPhase !== 'synced' ||
+      prevDevices !== nextDevices;
+    if (shouldEmit) {
+      this.emit();
+    }
   }
 
-  private scheduleWrite(delayMs: number): void {
+  private scheduleWrite(delayMs: number, silent = false): void {
     this.hasPendingWrite = true;
+    if (!silent) {
+      this.hasUserDirtyWrite = true;
+    }
     if (this.writeTimer) clearTimeout(this.writeTimer);
     this.writeTimer = setTimeout(() => {
-      this.flushWrite().catch(err => this.handleError(err));
+      this.flushWrite(!this.hasUserDirtyWrite).catch(err => this.handleError(err));
     }, delayMs);
   }
 
-  private async flushWrite(): Promise<void> {
+  private async flushWrite(silent = false): Promise<void> {
     if (this.isDestroyed || !this.accessToken) return;
     if (this.isWriting) {
       this.hasPendingWrite = true;
+      if (!silent) this.hasUserDirtyWrite = true;
       return;
     }
 
+    const shouldShowSyncing = !silent || this.hasUserDirtyWrite;
     this.isWriting = true;
     this.hasPendingWrite = false;
-    this.status = { ...this.status, phase: 'syncing', error: undefined };
-    this.emit();
+    this.hasUserDirtyWrite = false;
+    if (shouldShowSyncing) {
+      this.status = { ...this.status, phase: 'syncing', error: undefined };
+      this.emit();
+    }
 
     try {
       this.localRegister = {
@@ -1460,17 +1527,22 @@ export class DriveClipboardEngine {
         }
       }
 
+      const prevPhase = this.status.phase;
+      const prevDevices = this.status.activeDevices;
+      const nextDevices = this.buildSnapshot().activeDevices;
       this.status = {
         phase: 'synced',
         lastSyncedAt: Date.now(),
-        activeDevices: this.buildSnapshot().activeDevices,
+        activeDevices: nextDevices,
         error: undefined,
       };
-      this.emit();
+      if (shouldShowSyncing || prevPhase !== 'synced' || prevDevices !== nextDevices) {
+        this.emit();
+      }
     } finally {
       this.isWriting = false;
       if (this.hasPendingWrite && !this.isDestroyed && this.accessToken) {
-        this.scheduleWrite(180);
+        this.scheduleWrite(180, !this.hasUserDirtyWrite);
       }
     }
   }
