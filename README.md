@@ -1,193 +1,147 @@
-# 💠 Matrix Workspace
+# DriveShield
 
-> **Combine your Google Drive, Microsoft OneDrive, and Dropbox into one giant, secure hard drive inside your browser — with zero servers, automatic backup protection, and complete privacy.**
+> **A zero-database, privacy-first handoff workspace powered by your own Google Drive.**  
+> Blind Drop Links · Cross-Network Encrypted Clipboard · Large File Relay Across Your Devices
 
-<div align="center">
-
-[![Zero Backend](https://img.shields.io/badge/Server-Zero%20Server%20(100%25%20In%20Browser)-10b981.svg?style=for-the-badge)](#-why-matrix)
-[![Encryption](https://img.shields.io/badge/Security-AES--256--GCM%20Military%20Grade-8b5cf6.svg?style=for-the-badge)](#-how-your-files-stay-private)
-[![Backup](https://img.shields.io/badge/Backup-RAID--5%20Crash%20Protection-f59e0b.svg?style=for-the-badge)](#-how-raid-5-crash-protection-works)
-[![Transfer](https://img.shields.io/badge/Sharing-Direct%20P2P%20(No%20Cloud)-ec4899.svg?style=for-the-badge)](#-cool-features-you-can-use-right-now)
-[![License](https://img.shields.io/badge/License-MIT-3b82f6.svg?style=for-the-badge)](LICENSE)
-
-<br/>
-
-**[What is Matrix?](#-what-is-matrix)** • **[Why Do You Need It?](#-why-do-you-need-it)** • **[How It Works (In Simple Terms)](#-how-it-works-in-simple-terms)** • **[Cool Features](#-cool-features-you-can-use-right-now)** • **[Quick Setup](#-how-to-run-it-on-your-computer)**
-
-</div>
+DriveShield turns your Google Drive into the storage and sync layer for three focused workflows — with **no database server**, **no third-party file custody**, and **zero file bytes passing through our backend**.
 
 ---
 
-## 💡 What is Matrix?
+## Why DriveShield?
 
-Think of **Matrix** as a smart virtual hard drive that runs completely inside your web browser. 
-
-Instead of keeping separate files on Google Drive, OneDrive, and Dropbox, Matrix lets you connect all your accounts into **one unified storage pool**. 
-
-When you upload a file:
-1. Matrix locks and encrypts it on your computer.
-2. It slices the file into small pieces.
-3. It spreads the pieces across your different cloud accounts.
-4. It creates a special **rescue piece (backup)** so that even if one cloud goes down or deletes your account, **you never lose your file!**
-
-Best of all: **There is no middle server.** Matrix does not have a backend company watching your data, storing your passwords, or reading your emails. Everything happens right on your device.
-
----
-
-## ❓ Why Do You Need It?
-
-| What Happens Today ❌ | What Matrix Gives You ✅ |
+| Everyday Problem | How DriveShield Solves It |
 | :--- | :--- |
-| **Scattered Storage**: You have files on Google, files on Microsoft, and files on Dropbox. Keeping track is a mess. | **One Big Storage Pool**: Connect as many accounts as you have (free or paid) and see all your combined space in one simple bar. |
-| **Lost Files If an Account Fails**: If Google suspends your account or OneDrive has an outage, your file is gone. | **Crash Proof**: If one cloud account breaks or disappears, Matrix uses smart math to rebuild your file automatically. |
-| **Big Tech Reads Your Data**: Cloud providers can scan your personal photos, tax files, and private work documents. | **Total Privacy**: Your files are encrypted with bank-level security before they leave your computer. Clouds only see scrambled, unreadable puzzle pieces. |
-| **Expensive Monthly Subscriptions**: Paying $10/month on multiple accounts just to store a few big files. | **100% Free & Open Source**: Maximize the storage you already have without extra monthly fees. |
+| Collecting files from clients, students, or event guests without forcing them to log in | **Blind Drop Links** stream uploads straight into your Drive folder — senders cannot view, edit, or delete other files |
+| Clipboard and LAN transfer apps stop working once you leave the same Wi-Fi | **Live Clipboard** and **My Devices Relay** sync over any internet connection and work asynchronously when the other device is offline |
+| File-request SaaS portals charge monthly fees and store copies on their own servers | **Zero-database capability tokens** keep file storage, quotas, and revocation inside your own Google Drive |
+| Apps that browse and display your full Drive history hurt privacy | **Aggregate storage meter only** — shows total `used / limit · free` right under the header with zero filenames or file history exposed |
 
 ---
 
-## 🧩 How It Works (In Simple Terms)
+## Core Features
 
-You don't need a computer science degree to understand Matrix. Here is the entire journey of a file:
+### 1. Blind Drop Links (Anonymous Upload-Only Portals)
+Create shareable links (`/?d=<token>`) mapped to any folder in your Google Drive. Senders never need to sign in, and uploaded files belong strictly to you.
+- **Direct Browser → Drive streaming:** Resumable uploads use single-use, Origin-locked Drive sessions with a Web Worker and crash-safe IndexedDB resume journal.
+- **Access controls & limits:** Exact expiry deadlines, optional `scrypt`-hashed passcodes, max file size, upload count limits, cumulative link quota, and blind duplicate detection.
+- **Dual-layer file validation:** Preset or custom allowed extensions (e.g., `.pdf,.mp4,.zip`) enforced both client-side and server-side before issuing a Drive session, alongside executable MIME and magic-byte header blocking.
+- **Organized intake:** Optional sender name prefix, automatic per-sender date subfolders, optional sender note saved alongside the file, auto-trash scheduling tags, and custom thank-you messages shown after upload or note completion.
+- **Privacy-safe arrival alerts:** Optional in-tab toast notification and gentle Web Audio chime triggered strictly by aggregate upload count changes — never displaying filenames.
+- **QR poster export:** One-click **Copy link** plus high-contrast **Download PNG** QR code generation inside the QR dialog.
+- **Instant revocation:** Revoking a link increments its epoch inside your hidden Drive `appDataFolder`, immediately invalidating previously shared URLs.
 
+### 2. Live Clipboard (Anywhere, Conflict-Free)
+Sync live text, clipboard images, pinned snippets, and history across laptops and phones on any network.
+- **Hybrid Logical Clock (HLC) sync:** Lock-free CRDT-style merging across per-device JSON registers in Google Drive's hidden `appDataFolder` — no overwrites when two devices edit offline.
+- **Monthly archive shards:** Keeps hot history fast while archiving older entries cleanly inside `appDataFolder`.
+- **Silent background sync:** Background presence heartbeats and empty change polls run quietly without flashing spinners; the sync indicator spins only on initial connect, manual **Sync now**, or your own edits.
+- **Optional zero-knowledge E2EE:** Lock clipboard text in the browser with a passphrase using WebCrypto **AES-256-GCM** (`dse1:` envelope). Your passphrase stays strictly in memory and is never sent to Drive or the server.
+
+### 3. My Devices File Relay
+Send large files long-distance between your own phone and laptop using Google Drive Inbox as an offline relay.
+- **Burn-after-download limits:** Automatically clean up after **1, 3, or 5 downloads**.
+- **Auto-trash schedule:** Tag relayed files to expire in **24h, 7d, or 30d**.
+- **Invisible WebRTC P2P fast path:** Attempts direct peer-to-peer delivery when both devices are online and falls back seamlessly to Drive when needed.
+
+### 4. Compact Private Storage Meter & PWA Support
+- **Header storage strip:** Fetches only Google Drive's aggregate `storageQuota` (`used / limit · free`) with amber warning at ≥85% and red alert at ≥95%.
+- **Installable PWA with OS Share Target:** Share text, images, or files straight from the Android/OS share sheet into Live Clipboard or My Devices.
+
+---
+
+## How It Works (Zero-Database Architecture)
+
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│                             Browser / PWA                               │
+│  ┌──────────────┐   ┌─────────────────────────┐   ┌──────────────────┐  │
+│  │ Live         │   │ Blind Drop Links        │   │ My Devices Relay │  │
+│  │ Clipboard    │   │ + QR PNG + Count Alerts │   │ + Direct WebRTC  │  │
+│  └──────┬───────┘   └────────────┬────────────┘   └────────┬─────────┘  │
+└─────────┼────────────────────────┼─────────────────────────┼────────────┘
+          │                        │                         │
+          │                        ▼                         │
+          │          Stateless Serverless Broker             │
+          │          (/api/auth/* · /api/drop/*)             │
+          │          • AES-256-GCM capability sealing        │
+          │          • Passcode / PoW / extension checks     │
+          │          • Issues Origin-locked upload URI       │
+          │          • Zero database · Zero file bytes       │
+          │                        │                         │
+          ▼                        ▼                         ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│                       Your Own Google Drive API                         │
+│     • appDataFolder (HLC sync registers, shards, revocation epochs)     │
+│     • Target folders (direct resumable uploads, auto-subfolders)        │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
-Step 1: You drop a file (e.g. Vacation.mp4) into Matrix.
-  │
-  ▼
-Step 2: Matrix locks it with a secret key only you own (AES-256-GCM Encryption).
-  │
-  ▼
-Step 3: Matrix cuts the encrypted file into 3 pieces:
-  ├── Piece 1  ───> Saved safely in Google Drive
-  ├── Piece 2  ───> Saved safely in Microsoft OneDrive
-  └── Piece 3  ───> Saved safely in Dropbox
-  │
-  ▼
-Step 4: Matrix creates an extra "Rescue Piece" (Parity):
-  └── Rescue Piece ───> If ANY cloud goes down, this piece rebuilds the missing data!
-```
 
-When you want your file back, Matrix downloads the pieces, snaps them back together, unlocks your file, and gives you your original file in less than a second.
+### Serverless Endpoints (`/api`)
+- `POST /api/auth/exchange` — Exchanges a Google OAuth authorization code for tokens (optional always-on offline refresh mode).
+- `POST /api/auth/refresh` — Silently refreshes expired access tokens server-side so `GOOGLE_CLIENT_SECRET` never reaches the browser.
+- `POST /api/drop/create` — Verifies folder access and seals link rules, expiry, allowed extensions, thank-you text, and owner credentials inside an AES-256-GCM capability token.
+- `POST /api/drop/meta` — Returns public-safe metadata (label, limits, allowed types, thank-you message, Proof-of-Work challenge) without exposing folder IDs or credentials.
+- `POST /api/drop/session` — Enforces rate limits, passcode, Proof-of-Work, extension allowlist, executable header/MIME blocks, quotas, revocation epoch, and duplicate checks before returning a single-use Drive resumable upload URI.
+- `POST /api/drop/note` — Saves sender text notes directly into the link's Drive folder or sender subfolder.
 
 ---
 
-## 🛡️ How RAID-5 Crash Protection Works
-
-Have you ever had a USB stick corrupt or an online account get locked? It hurts. 
-
-Matrix solves this with a technique called **RAID-5**:
-- Imagine your file is the math equation: **`2 + 3 = 5`**
-- Matrix saves `2` in Google Drive, `3` in OneDrive, and the answer `5` (the rescue piece) in Dropbox.
-- If Google Drive is down and you lose the `2`, Matrix looks at `_ + 3 = 5` and immediately knows the missing piece was `2`!
-- **Instant Fault Reconstruction**: Even if you delete a chunk directly from your Google Drive, Matrix automatically detects the loss, pulls the parity rescue block, computes the missing piece in a background Web Worker, and outputs the exact original file.
+## Security & Privacy Highlights
+- **Scoped Google access:** Uses only `drive.file` and `drive.appdata` (plus `email profile openid`).
+- **No database or file custody:** File bytes stream directly from sender browsers to Google Drive.
+- **Tamper-proof links:** Capabilities are authenticated with AES-256-GCM using a server-only `DROP_MASTER_KEY`.
+- **In-memory secrets:** Optional clipboard encryption passphrases stay only in React memory.
+- **Zero Drive history UI:** Neither the storage meter nor upload arrival alerts fetch or display Drive filenames.
 
 ---
 
-## ⚛️ Post-Quantum Cryptography & Retrospective Decryption Resistance
+## Local Development
 
-### Threat Model: Retrospective Decryption (Harvest Now, Decrypt Later)
-Encrypted internet traffic and cloud backups are routinely intercepted and archived today. When **Cryptographically Relevant Quantum Computers (CRQCs)** become operational:
-* **Shor's Algorithm** will solve the discrete logarithm and integer factorization problems in polynomial time, breaking standard RSA and Elliptic Curve Diffie-Hellman (ECDH).
-* **Grover's Algorithm** accelerates brute-force search by $O(\sqrt{N})$, weakening standard 128-bit symmetric ciphers.
+### Requirements
+- Node.js 18+
+- A Google Cloud OAuth 2.0 Client ID configured with `drive.file` and `drive.appdata`
 
-### Cryptographic Architecture & Defense Specifications:
-1. **Information-Theoretic Multi-Cloud Dissolution**:
-   Because files are stripped across independent cloud providers (Google, Microsoft, Dropbox), an attacker intercepting or harvesting one cloud provider holds only an incomplete fraction of the stripe. Under information-theoretic secret sharing, an isolated fraction has **zero mutual information** with the plaintext. Even an infinite-qubit quantum computer cannot decrypt data that was never captured.
-2. **Grover-Proof 256-Bit Symmetric Security**:
-   By deriving AES-256-GCM keys with 150,000 rounds of PBKDF2 with SHA-512 and 512-bit quantum entropy seeds, the cipher maintains a 128-bit quantum security floor (NIST Level 5 quantum resilience).
-3. **NIST ML-KEM / Kyber-768 Hybrid Lattice P2P & Magic Sharing**:
-   Our WebRTC Direct P2P tunnel and Magic Links utilize post-quantum lattice-based key encapsulation to protect peer exchanges against retroactive quantum decryption.
-
----
-
-## 🔐 How Your Files Stay Private
-
-1. **Zero-Knowledge**: When Google, Microsoft, or Dropbox look at their servers, they only see random junk names like `Vacation.mp4.part0`. They cannot see what is inside, open it, or preview it.
-2. **No Middleman Server**: Matrix runs directly in your browser. There is no "Matrix Company Server" between you and your clouds.
-3. **Your Keys Stay on Your Device**: The password key that opens your files is saved in your browser's private memory (`IndexedDB`). It never gets sent to the internet.
-
----
-
-## 🌟 Cool Features You Can Use Right Now
-
-### 1. 📂 Mount Your Computer's Real Folder
-Click **"Mount Desktop Folder"** to connect a folder from your actual laptop or desktop (like `C:\Users\You\Documents\MatrixVault`). 
-- Any file you add can be synced straight to your cloud pool with 1 click.
-- Decrypted files can be saved straight back onto your physical hard drive without download popups.
-
-### 2. ⚡ Direct P2P Transfer (Send Big Files Friend-to-Friend)
-Need to send a huge video or file to a friend without uploading it to a public website?
-- Open the **P2P Direct Tunnel**.
-- Share a short connection code with your friend.
-- Your computers connect directly (browser to browser). The file streams straight to them with zero cloud limits.
-
-### 3. ⚖️ Smart Auto-Balancer
-If your Google Drive is 90% full, but your OneDrive has plenty of free space, the **Matrix Rebalancer** automatically moves file pieces to where there is more room. You never have to manually shuffle files again.
-
-### 4. ✉️ Unified Inbox (Gmail + Outlook)
-Check your Gmail and Outlook in one clean screen. Send emails, search across all your inboxes, and attach files from your secure multi-cloud drive without switching tabs.
-
-### 5. ⌘K Fast Command Bar
-Press `Ctrl + K` (or `Cmd + K` on Mac) anywhere in the app to open the quick launcher. Search your files, check storage, compose an email, or jump to any setting in half a second.
-
----
-
-## 🚀 How to Run It on Your Computer
-
-Anyone can run Matrix locally in 3 minutes.
-
-### What you need:
-- A computer (Windows, Mac, or Linux)
-- [Node.js](https://nodejs.org/) installed (version 18 or newer)
-
-### Step-by-Step:
-
-1. **Download the code**:
-   ```bash
-   git clone https://github.com/your-username/matrix-workspace.git
-   cd matrix-workspace
-   ```
-
-2. **Install the dependencies**:
+### Setup
+1. **Install dependencies:**
    ```bash
    npm install
    ```
-
-3. **Start the app**:
+2. **Configure environment variables:**
+   Copy `.env.example` to `.env` and fill in your values:
+   - `DROP_MASTER_KEY` — 32+ random bytes (server-only) used to seal/verify Drop Link capability tokens.
+   - `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` — optional, server-only, required for 24/7 offline refresh tokens on Drop Links.
+   - `GEMINI_API_KEY` — optional if using server-side Gemini capabilities.
+3. **Run the development server:**
    ```bash
    npm run dev
    ```
-
-4. **Open your browser**:
-   Go to: `http://localhost:3000`
-
-That's it! You are now running your own private multi-cloud operating system.
-
----
-
-## 🧪 Try the 30-Second Test
-
-Want to see the magic in action right away?
-
-1. Open **Virtual Drive** in the app.
-2. Drag and drop any image or PDF into the box.
-3. You will see Matrix slice it up, encrypt it, and create the backup rescue piece right before your eyes.
-4. Try downloading it — it reassembles back into your exact original file with zero quality loss!
+   Open `http://localhost:3000`.
+4. **Type-check & build:**
+   ```bash
+   npm run lint
+   npm run build
+   ```
 
 ---
 
-## 📜 Simple Tech Stack Summary (For Curious Devs)
-
-- **Frontend**: React + TypeScript + Tailwind CSS
-- **Fast Build Tool**: Vite
-- **Encryption**: Web Crypto API (`AES-256-GCM` + `PBKDF2`)
-- **Background Speed**: Web Workers (keeps the UI fast during big file encryption)
-- **Direct Transfers**: WebRTC `RTCDataChannel`
-- **Local Disk Sync**: Native HTML5 `showDirectoryPicker` (File System Access API)
-- **Storage & State**: `idb-keyval` (IndexedDB)
-- **APIs**: Direct Google Drive REST, Microsoft Graph API, Dropbox v2
+## Deployment
+Deploy directly to **Vercel** (free tier works out of the box with the included `vercel.json` and `/api/*` serverless functions). Add `DROP_MASTER_KEY`, `GOOGLE_CLIENT_ID`, and `GOOGLE_CLIENT_SECRET` in your Vercel Project Environment Variables and redeploy whenever you update server routes in `api/` or `lib/`.
 
 ---
 
-## 📄 License
+## Tech Stack
+- **Frontend:** React 19, TypeScript, Tailwind CSS v4, Vite, Lucide icons, `qrcode`
+- **Backend (Stateless):** Node.js serverless functions (`/api/*`), Express (`server.ts` for local dev), `node:crypto` (AES-256-GCM, `scrypt`, HMAC-SHA256)
+- **Sync & Storage:** Google Drive REST API v3 (`appDataFolder` + `drive.file`), Hybrid Logical Clocks (HLC), IndexedDB (`idb-keyval`)
+- **Transfers & Crypto:** Web Crypto API, Web Workers, WebRTC `RTCDataChannel`, Service Worker PWA Share Target
 
-This project is licensed under the [MIT License](LICENSE). It is completely free for everyone to use, study, and improve.
+---
+
+## Roadmap
+- Lightweight native **Tauri (Rust)** desktop builds for Windows & macOS (~2–3 MB) with global hotkey handoff.
+- **Shared Team Spaces** (multi-account encrypted Drive folder + WebRTC peer sync) for hackathon teams and ongoing collaborators.
+
+---
+
+## License
+Licensed under the [MIT License](LICENSE).
