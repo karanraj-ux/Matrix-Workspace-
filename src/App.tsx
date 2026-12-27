@@ -388,29 +388,44 @@ export default function App() {
     setLocationKey(`${window.location.pathname}${window.location.search}${window.location.hash}`);
   }, []);
 
+  // On the Vercel website, if opened from Tauri (`?desktop_port=...&desktop_state=...`),
+  // hand the live signed-in session straight back to the local desktop app (zero redirect_uri_mismatch!).
+  useEffect(() => {
+    if (inTauri || !session?.accessToken) return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const portStr = params.get('desktop_port');
+      const state = params.get('desktop_state');
+      const port = portStr ? Number(portStr) : 0;
+      if (!state || !Number.isInteger(port) || port < 1024 || port > 65535) return;
+      const expiresIn = Math.max(60, Math.floor((session.expiresAt - Date.now()) / 1000));
+      const handoff = new URL(`http://127.0.0.1:${port}/oauth/callback`);
+      handoff.searchParams.set('state', state);
+      handoff.searchParams.set('access_token', session.accessToken);
+      if (session.refreshToken) {
+        handoff.searchParams.set('refresh_token', session.refreshToken);
+      }
+      handoff.searchParams.set('expires_in', String(expiresIn));
+      window.location.replace(handoff.toString());
+    } catch {
+      // ignore invalid URL params
+    }
+  }, [inTauri, session]);
+
   const handleSignIn = useCallback(
     async (preferOffline = false) => {
       setAuthError(null);
       if (isTauriDesktop()) {
-        // Native loopback OAuth in the user's real system browser -> exchanges via Vercel for 24/7 refresh_token
+        // Opens the authorized Vercel site in the user's real browser and receives the session back locally.
         setIsSigningIn(true);
         try {
-          const { code, redirectUri } = await startDesktopOAuth(CLIENT_ID, SCOPES);
-          const exRes = await fetch(apiUrl('/api/auth/exchange'), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ code, redirectUri }),
-          });
-          const exData = await exRes.json();
-          if (!exRes.ok || !exData.accessToken) {
-            throw new Error(exData.error || 'Token exchange failed');
-          }
-          const profile = await fetchGoogleProfile(exData.accessToken);
+          const tokens = await startDesktopOAuth();
+          const profile = await fetchGoogleProfile(tokens.accessToken);
           setSession({
             ...profile,
-            accessToken: exData.accessToken,
-            refreshToken: exData.refreshToken,
-            expiresAt: Date.now() + (exData.expiresIn || 3600) * 1000,
+            accessToken: tokens.accessToken,
+            refreshToken: tokens.refreshToken,
+            expiresAt: Date.now() + (tokens.expiresIn || 3600) * 1000,
           });
         } catch (err) {
           setAuthError(err instanceof Error ? err.message : 'Desktop sign-in failed.');
@@ -702,7 +717,7 @@ export default function App() {
           </div>
           <div className="px-2 py-1 flex items-center justify-between">
             <PWAInstallButton />
-            <span className="tabular-mono text-[10px] text-slate-400">v0.2.1</span>
+            <span className="tabular-mono text-[10px] text-slate-400">v0.2.2</span>
           </div>
         </div>
       </aside>

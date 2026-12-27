@@ -202,8 +202,9 @@ fn update_perch_prefs(
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DesktopOAuthResult {
-    code: String,
-    redirect_uri: String,
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: u64,
 }
 
 fn url_encode(input: &str) -> String {
@@ -252,17 +253,12 @@ fn parse_query_param(query: &str, key: &str) -> Option<String> {
 }
 
 #[tauri::command]
-async fn start_desktop_oauth(
-    app: AppHandle,
-    client_id: String,
-    scope: String,
-) -> Result<DesktopOAuthResult, String> {
+async fn start_desktop_oauth(app: AppHandle) -> Result<DesktopOAuthResult, String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("Port bind failed: {e}"))?;
     let port = listener
         .local_addr()
         .map_err(|e| format!("Local addr error: {e}"))?
         .port();
-    let redirect_uri = format!("http://127.0.0.1:{port}/oauth/callback");
 
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -270,11 +266,9 @@ async fn start_desktop_oauth(
         .unwrap_or(0);
     let state_token = format!("ud-{port}-{nanos:x}");
 
+    // Open the ALREADY Google-authorized Vercel website so Google OAuth never hits redirect_uri_mismatch.
     let auth_url = format!(
-        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&state={}",
-        url_encode(client_id.trim()),
-        url_encode(&redirect_uri),
-        url_encode(scope.trim()),
+        "https://matrix-workspace.vercel.app/?desktop_port={port}&desktop_state={}",
         url_encode(&state_token),
     );
 
@@ -284,10 +278,8 @@ async fn start_desktop_oauth(
         .map_err(|e| format!("Could not open browser: {e}"))?;
 
     let (tx, rx) = std::sync::mpsc::channel::<Result<DesktopOAuthResult, String>>();
-    let redirect_clone = redirect_uri.clone();
 
     std::thread::spawn(move || {
-        let _ = listener.set_nonblocking(false);
         let deadline = std::time::Instant::now() + Duration::from_secs(180);
         let _ = listener.set_nonblocking(true);
 
@@ -295,7 +287,7 @@ async fn start_desktop_oauth(
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                    let mut buf = [0u8; 4096];
+                    let mut buf = [0u8; 8192];
                     let n = stream.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let first_line = req.lines().next().unwrap_or("");
@@ -303,17 +295,19 @@ async fn start_desktop_oauth(
 
                     if let Some((_, query)) = path_part.split_once('?') {
                         let got_state = parse_query_param(query, "state").unwrap_or_default();
-                        let got_code = parse_query_param(query, "code");
-                        let got_err = parse_query_param(query, "error");
+                        let got_access = parse_query_param(query, "access_token").unwrap_or_default();
+                        let got_refresh = parse_query_param(query, "refresh_token")
+                            .filter(|s| !s.is_empty());
+                        let got_expires = parse_query_param(query, "expires_in")
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(3600);
 
                         let (ok, msg) = if got_state != state_token {
                             (false, "Sign-in state mismatch. Please try again from UseDrive.")
-                        } else if let Some(err) = got_err {
-                            (false, if err == "access_denied" { "Sign-in was cancelled." } else { "Google Sign-In failed. Please try again." })
-                        } else if got_code.is_some() {
-                            (true, "You're signed in to UseDrive! You can close this tab and return to the app.")
+                        } else if got_access.is_empty() {
+                            (false, "Missing access token from browser handoff.")
                         } else {
-                            (false, "Missing authorization code.")
+                            (true, "UseDrive Desktop is now connected! You can close this tab.")
                         };
 
                         let html = format!(
@@ -332,8 +326,9 @@ async fn start_desktop_oauth(
 
                         if ok {
                             let _ = tx.send(Ok(DesktopOAuthResult {
-                                code: got_code.unwrap_or_default(),
-                                redirect_uri: redirect_clone,
+                                access_token: got_access,
+                                refresh_token: got_refresh,
+                                expires_in: got_expires,
                             }));
                         } else {
                             let _ = tx.send(Err(msg.to_string()));
