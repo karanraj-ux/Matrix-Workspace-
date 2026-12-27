@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -196,6 +199,167 @@ fn update_perch_prefs(
     Ok(snapshot)
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopOAuthResult {
+    code: String,
+    redirect_uri: String,
+}
+
+fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn url_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let mut parts = pair.splitn(2, '=');
+        let k = parts.next()?;
+        let v = parts.next().unwrap_or("");
+        if k == key {
+            return Some(url_decode(v));
+        }
+    }
+    None
+}
+
+#[tauri::command]
+async fn start_desktop_oauth(
+    app: AppHandle,
+    client_id: String,
+    scope: String,
+) -> Result<DesktopOAuthResult, String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("Port bind failed: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Local addr error: {e}"))?
+        .port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/oauth/callback");
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let state_token = format!("ud-{port}-{nanos:x}");
+
+    let auth_url = format!(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&state={}",
+        url_encode(client_id.trim()),
+        url_encode(&redirect_uri),
+        url_encode(scope.trim()),
+        url_encode(&state_token),
+    );
+
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(&auth_url, None::<&str>)
+        .map_err(|e| format!("Could not open browser: {e}"))?;
+
+    let (tx, rx) = std::sync::mpsc::channel::<Result<DesktopOAuthResult, String>>();
+    let redirect_clone = redirect_uri.clone();
+
+    std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(false);
+        let deadline = std::time::Instant::now() + Duration::from_secs(180);
+        let _ = listener.set_nonblocking(true);
+
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path_part = first_line.split_whitespace().nth(1).unwrap_or("");
+
+                    if let Some((_, query)) = path_part.split_once('?') {
+                        let got_state = parse_query_param(query, "state").unwrap_or_default();
+                        let got_code = parse_query_param(query, "code");
+                        let got_err = parse_query_param(query, "error");
+
+                        let (ok, msg) = if got_state != state_token {
+                            (false, "Sign-in state mismatch. Please try again from UseDrive.")
+                        } else if let Some(err) = got_err {
+                            (false, if err == "access_denied" { "Sign-in was cancelled." } else { "Google Sign-In failed. Please try again." })
+                        } else if got_code.is_some() {
+                            (true, "You're signed in to UseDrive! You can close this tab and return to the app.")
+                        } else {
+                            (false, "Missing authorization code.")
+                        };
+
+                        let html = format!(
+                            "<!doctype html><html><body style='font-family:system-ui;background:#000;color:#f5f5f7;display:flex;align-items:center;justify-content:center;height:100vh;margin:0'><div style='text-align:center;padding:24px'><h2 style='margin:0 0 8px'>{}</h2><p style='color:#98989d;margin:0'>{}</p></div></body></html>",
+                            if ok { "Connected" } else { "Sign-In Issue" },
+                            msg
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 {} OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            if ok { "200" } else { "400" },
+                            html.len(),
+                            html
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+
+                        if ok {
+                            let _ = tx.send(Ok(DesktopOAuthResult {
+                                code: got_code.unwrap_or_default(),
+                                redirect_uri: redirect_clone,
+                            }));
+                        } else {
+                            let _ = tx.send(Err(msg.to_string()));
+                        }
+                        break;
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() > deadline {
+                        let _ = tx.send(Err("Sign-in timed out. Please try again.".to_string()));
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(format!("Callback listener error: {e}")));
+                    break;
+                }
+            }
+        }
+    });
+
+    rx.recv_timeout(Duration::from_secs(185))
+        .map_err(|_| "Sign-in timed out.".to_string())?
+}
+
 #[tauri::command]
 fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
     let trimmed = url.trim();
@@ -306,6 +470,7 @@ pub fn run() {
             set_perch_expanded,
             update_perch_prefs,
             open_external_url,
+            start_desktop_oauth,
         ])
         .run(tauri::generate_context!())
         .expect("error while running UseDrive desktop shell");

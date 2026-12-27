@@ -223,7 +223,16 @@ export function isAllowedCallerOrigin(origin: string | undefined, hostHeader: st
   if (!origin) return null;
   try {
     const parsed = new URL(origin);
+    // Allow Tauri desktop WebView origins (macOS: tauri://localhost, Windows: http(s)://tauri.localhost)
+    if (
+      parsed.protocol === 'tauri:' && parsed.hostname === 'localhost'
+    ) {
+      return origin;
+    }
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (parsed.hostname === 'tauri.localhost') {
+      return parsed.origin;
+    }
     if (hostHeader && parsed.host.toLowerCase() === hostHeader.toLowerCase()) {
       return parsed.origin;
     }

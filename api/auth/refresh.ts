@@ -5,6 +5,23 @@ import {
 } from '../../lib/dropProtocol.js';
 
 export default async function handler(req: any, res: any) {
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  const hostHeader =
+    typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : typeof req.headers.host === 'string'
+      ? req.headers.host
+      : undefined;
+  const allowedOrigin = originHeader ? isAllowedCallerOrigin(originHeader, hostHeader) : null;
+  if (allowedOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Vary', 'Origin');
+  }
+  if (req.method === 'OPTIONS') {
+    return res.status(allowedOrigin ? 204 : 403).end();
+  }
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
   }
@@ -16,14 +33,7 @@ export default async function handler(req: any, res: any) {
       });
     }
 
-    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    const hostHeader =
-      typeof req.headers['x-forwarded-host'] === 'string'
-        ? req.headers['x-forwarded-host'].split(',')[0].trim()
-        : typeof req.headers.host === 'string'
-        ? req.headers.host
-        : undefined;
-    if (originHeader && !isAllowedCallerOrigin(originHeader, hostHeader)) {
+    if (originHeader && !allowedOrigin) {
       return res.status(403).json({ error: 'Forbidden origin' });
     }
 

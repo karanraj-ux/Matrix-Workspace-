@@ -61,3 +61,17 @@ export async function openExternalUrl(url: string): Promise<boolean> {
     return false;
   }
 }
+
+export async function startDesktopOAuth(
+  clientId: string,
+  scope: string
+): Promise<{ code: string; redirectUri: string }> {
+  const invoke = getInvoke();
+  if (!invoke) {
+    throw new Error('Desktop OAuth is only available inside the Tauri app.');
+  }
+  return invoke<{ code: string; redirectUri: string }>('start_desktop_oauth', {
+    clientId,
+    scope,
+  });
+}

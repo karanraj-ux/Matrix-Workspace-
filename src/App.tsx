@@ -18,9 +18,9 @@ import { StorageMeterBar } from './components/StorageMeterBar';
 import {
   getPerchState,
   isTauriDesktop,
-  openExternalUrl,
   setPerchEdge,
   setPerchExpanded,
+  startDesktopOAuth,
   type PerchEdge,
 } from './services/tauriPerch';
 import { apiUrl } from './services/apiBase';
@@ -392,12 +392,31 @@ export default function App() {
     async (preferOffline = false) => {
       setAuthError(null);
       if (isTauriDesktop()) {
-        // Google OAuth blocks embedded WebView popups on tauri://localhost.
-        // Open the verified production web app in the user's system browser.
-        setAuthError(
-          'Google blocks sign-in popups inside desktop WebViews. Opening UseDrive in your browser (https://matrix-workspace.vercel.app) for secure sign-in — keep it signed in for instant sync.'
-        );
-        await openExternalUrl('https://matrix-workspace.vercel.app');
+        // Native loopback OAuth in the user's real system browser -> exchanges via Vercel for 24/7 refresh_token
+        setIsSigningIn(true);
+        try {
+          const { code, redirectUri } = await startDesktopOAuth(CLIENT_ID, SCOPES);
+          const exRes = await fetch(apiUrl('/api/auth/exchange'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ code, redirectUri }),
+          });
+          const exData = await exRes.json();
+          if (!exRes.ok || !exData.accessToken) {
+            throw new Error(exData.error || 'Token exchange failed');
+          }
+          const profile = await fetchGoogleProfile(exData.accessToken);
+          setSession({
+            ...profile,
+            accessToken: exData.accessToken,
+            refreshToken: exData.refreshToken,
+            expiresAt: Date.now() + (exData.expiresIn || 3600) * 1000,
+          });
+        } catch (err) {
+          setAuthError(err instanceof Error ? err.message : 'Desktop sign-in failed.');
+        } finally {
+          setIsSigningIn(false);
+        }
         return;
       }
       if (!window.google?.accounts?.oauth2) {
@@ -683,7 +702,7 @@ export default function App() {
           </div>
           <div className="px-2 py-1 flex items-center justify-between">
             <PWAInstallButton />
-            <span className="tabular-mono text-[10px] text-slate-400">v0.2.0</span>
+            <span className="tabular-mono text-[10px] text-slate-400">v0.2.1</span>
           </div>
         </div>
       </aside>

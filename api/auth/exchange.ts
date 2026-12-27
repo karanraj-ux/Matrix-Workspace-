@@ -5,7 +5,26 @@ import {
   isOfflineOAuthConfigured,
 } from '../../lib/dropProtocol.js';
 
+const LOOPBACK_REDIRECT_RE = /^http:\/\/(127\.0\.0\.1|localhost):\d{2,5}\/oauth\/callback$/;
+
 export default async function handler(req: any, res: any) {
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  const hostHeader =
+    typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : typeof req.headers.host === 'string'
+      ? req.headers.host
+      : undefined;
+  const allowedOrigin = originHeader ? isAllowedCallerOrigin(originHeader, hostHeader) : null;
+  if (allowedOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Vary', 'Origin');
+  }
+  if (req.method === 'OPTIONS') {
+    return res.status(allowedOrigin ? 204 : 403).end();
+  }
   if (req.method === 'GET') {
     return res.status(200).json(getServerConfigStatus());
   }
@@ -20,14 +39,7 @@ export default async function handler(req: any, res: any) {
       });
     }
 
-    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    const hostHeader =
-      typeof req.headers['x-forwarded-host'] === 'string'
-        ? req.headers['x-forwarded-host'].split(',')[0].trim()
-        : typeof req.headers.host === 'string'
-        ? req.headers.host
-        : undefined;
-    if (originHeader && !isAllowedCallerOrigin(originHeader, hostHeader)) {
+    if (originHeader && !allowedOrigin) {
       return res.status(403).json({ error: 'Forbidden origin' });
     }
 
@@ -40,10 +52,15 @@ export default async function handler(req: any, res: any) {
     }
 
     const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : req.body || {};
-    const { code } = body;
+    const { code, redirectUri } = body;
     if (typeof code !== 'string' || code.length < 10) {
       return res.status(400).json({ error: 'Missing authorization code' });
     }
+
+    const resolvedRedirectUri =
+      typeof redirectUri === 'string' && LOOPBACK_REDIRECT_RE.test(redirectUri)
+        ? redirectUri
+        : 'postmessage';
 
     const clientId = process.env.GOOGLE_CLIENT_ID!.trim();
     const clientSecret = process.env.GOOGLE_CLIENT_SECRET!.trim();
@@ -55,7 +72,7 @@ export default async function handler(req: any, res: any) {
         code,
         client_id: clientId,
         client_secret: clientSecret,
-        redirect_uri: 'postmessage',
+        redirect_uri: resolvedRedirectUri,
         grant_type: 'authorization_code',
       }).toString(),
     });
