@@ -13,6 +13,7 @@ import type { GoogleAccountSession } from './types/app';
 import { ClipboardView } from './views/ClipboardView';
 import { DropLinksView } from './views/DropLinksView';
 import { PublicDropView } from './views/PublicDropView';
+import { PublicSpaceView } from './views/PublicSpaceView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { StorageMeterBar } from './components/StorageMeterBar';
 import {
@@ -66,6 +67,21 @@ function parseDropTokenFromLocation(loc: { pathname: string; search: string; has
 
     const match = /^\/d\/([^/?#]+)\/?$/.exec(loc.pathname);
     if (match) return decodeURIComponent(match[1]);
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function parseSpaceTokenFromLocation(loc: { search: string; hash: string }): string | null {
+  try {
+    const queryToken = new URLSearchParams(loc.search).get('s');
+    if (queryToken && queryToken.length > 10) return queryToken;
+
+    if (loc.hash && loc.hash.startsWith('#s=')) {
+      const hashToken = decodeURIComponent(loc.hash.slice(3));
+      if (hashToken.length > 10) return hashToken;
+    }
     return null;
   } catch {
     return null;
@@ -550,11 +566,23 @@ export default function App() {
     search: window.location.search,
     hash: window.location.hash,
   });
+  const spaceToken = parseSpaceTokenFromLocation({
+    search: window.location.search,
+    hash: window.location.hash,
+  });
   void locationKey;
   if (dropToken) {
     return (
       <PublicDropView
         token={dropToken}
+        onGoHome={() => navigate('/')}
+      />
+    );
+  }
+  if (spaceToken) {
+    return (
+      <PublicSpaceView
+        token={spaceToken}
         onGoHome={() => navigate('/')}
       />
     );
@@ -605,7 +633,7 @@ export default function App() {
 
   return (
     <div
-      className={`${inTauri ? 'h-screen rounded-2xl border overflow-hidden shadow-2xl' : 'min-h-screen'} usedrive-canvas flex transition-colors duration-200 ${
+      className={`${inTauri ? 'h-screen flex-col rounded-2xl border overflow-hidden shadow-2xl' : 'min-h-screen'} usedrive-canvas flex transition-colors duration-200 ${
         oledTheme ? 'border-white/12' : 'border-slate-300'
       }`}
       onMouseEnter={() => {
@@ -616,8 +644,58 @@ export default function App() {
       }}
       onMouseLeave={scheduleAutoCollapse}
     >
+      {inTauri && (
+        <div
+          className={`shrink-0 h-9 px-3 border-b flex items-center justify-between gap-2 select-none ${
+            oledTheme ? 'bg-[#08080a]/90 border-white/10' : 'bg-[#f4f3f1]/95 border-slate-200'
+          }`}
+        >
+          <div className="flex items-center gap-1 min-w-0">
+            {(['top', 'right', 'bottom', 'left'] as const).map((edge) => (
+              <button
+                key={edge}
+                type="button"
+                onClick={() => void handleEdgeSwitch(edge)}
+                className={`px-2 py-0.5 rounded-[6px] text-[10px] font-semibold capitalize transition-colors whitespace-nowrap ${
+                  perchEdge === edge
+                    ? 'bg-[#0037B0] text-white'
+                    : 'text-slate-500 hover:bg-slate-200/70'
+                }`}
+              >
+                {edge}
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => setPerchPinned((p) => !p)}
+              title={perchPinned ? 'Unpin (auto-collapse on mouse leave)' : 'Pin open'}
+              aria-label={perchPinned ? 'Unpin window' : 'Pin window open'}
+              className={`w-7 h-7 rounded-[6px] border flex items-center justify-center transition-colors ${
+                perchPinned
+                  ? 'bg-[#0037B0] text-white border-[#0037B0]'
+                  : 'border-slate-200 text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <Pin className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void setExpandedBoth(false)}
+              title="Collapse to edge pill"
+              aria-label="Collapse to edge pill"
+              className="w-7 h-7 rounded-[6px] border border-slate-200 text-slate-600 hover:bg-slate-100 flex items-center justify-center transition-colors"
+            >
+              <Minimize2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className={`flex flex-1 min-w-0 ${inTauri ? 'min-h-0 overflow-hidden' : ''}`}>
       {/* Stitch 240px Workstation Sidebar (Desktop) */}
-      <aside className="hidden lg:flex lg:w-[240px] lg:shrink-0 lg:flex-col lg:justify-between usedrive-rail border-r sticky top-0 h-screen p-4">
+      <aside className={`hidden lg:flex lg:w-[240px] lg:shrink-0 lg:flex-col lg:justify-between usedrive-rail border-r p-4 ${inTauri ? 'h-full overflow-y-auto overscroll-contain' : 'sticky top-0 h-screen'}`}>
         <div className="space-y-6">
           {/* Brand */}
           <button
@@ -723,75 +801,37 @@ export default function App() {
       </aside>
 
       {/* Main Column */}
-      <div className="flex-1 min-w-0 flex flex-col">
+      <div className={`flex-1 min-w-0 min-h-0 flex flex-col ${inTauri ? 'overflow-y-auto overscroll-contain' : ''}`}>
         {/* 56px Sticky Command Bar */}
-        <header className="sticky top-0 z-30 usedrive-topbar border-b px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="sticky top-0 z-30 shrink-0 usedrive-topbar border-b px-3 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             {/* Mobile Brand */}
             <button
               onClick={() => {
                 setActiveTab('clipboard');
                 navigate('/');
               }}
-              className="lg:hidden inline-flex items-center gap-2 shrink-0"
+              className="lg:hidden inline-flex items-center gap-2 min-w-0"
             >
-              <span className="w-7 h-7 rounded-[8px] bg-[#0037B0] text-white font-display font-bold text-xs flex items-center justify-center">
+              <span className="w-7 h-7 rounded-[8px] bg-[#0037B0] text-white font-display font-bold text-xs flex items-center justify-center shrink-0">
                 U
               </span>
-              <span className="font-display font-bold text-[15px] text-slate-900">
+              <span className="font-display font-bold text-[15px] text-slate-900 truncate">
                 UseDrive
               </span>
             </button>
             <h1 className="hidden lg:block font-display text-[17px] font-semibold text-slate-900 truncate">
               {activeTab === 'clipboard' ? 'Live Clipboard' : 'Drop Links'}
             </h1>
-            <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-[#D1FAE5] text-[#064E3B]">
+            <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-[#D1FAE5] text-[#064E3B] whitespace-nowrap shrink-0">
               <span className="w-1.5 h-1.5 rounded-full bg-[#006C4A]" />
               {session ? 'Drive Connected' : 'Ready'}
             </span>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            {inTauri && (
-              <div className="hidden sm:flex items-center gap-1 mr-1">
-                {(['top', 'right', 'bottom', 'left'] as const).map((edge) => (
-                  <button
-                    key={edge}
-                    type="button"
-                    onClick={() => void handleEdgeSwitch(edge)}
-                    className={`px-2 py-1 rounded-[6px] text-[10px] font-semibold capitalize transition-colors ${
-                      perchEdge === edge
-                        ? 'bg-[#0037B0] text-white'
-                        : 'text-slate-500 hover:bg-slate-100'
-                    }`}
-                  >
-                    {edge}
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  onClick={() => setPerchPinned((p) => !p)}
-                  title={perchPinned ? 'Unpin (auto-collapse on mouse leave)' : 'Pin open'}
-                  className={`w-8 h-8 rounded-[8px] border flex items-center justify-center transition-colors ${
-                    perchPinned
-                      ? 'bg-[#0037B0] text-white border-[#0037B0]'
-                      : 'border-slate-200 text-slate-600 hover:bg-slate-100'
-                  }`}
-                >
-                  <Pin className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void setExpandedBoth(false)}
-                  title="Collapse to edge pill"
-                  className="w-8 h-8 rounded-[8px] border border-slate-200 text-slate-600 hover:bg-slate-100 flex items-center justify-center transition-colors"
-                >
-                  <Minimize2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <div className="lg:hidden">
-              <PWAInstallButton />
+              <PWAInstallButton compact />
             </div>
             <button
               type="button"
@@ -805,7 +845,7 @@ export default function App() {
             {session ? (
               <button
                 onClick={handleSignOut}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-[8px] transition-colors whitespace-nowrap shrink-0 min-h-[36px]"
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-[8px] transition-colors whitespace-nowrap shrink-0 min-h-[36px]"
                 title={`Signed in as ${session.email} — click to sign out`}
               >
                 <span className="hidden sm:inline truncate max-w-[160px]">{session.email}</span>
@@ -815,9 +855,15 @@ export default function App() {
               <button
                 onClick={() => handleSignIn(offlineOAuthEnabled)}
                 disabled={isSigningIn}
-                className="px-4 py-2 text-xs font-bold text-white bg-[#0037B0] hover:bg-[#1D4ED8] disabled:opacity-50 rounded-[8px] transition-colors whitespace-nowrap shrink-0 min-h-[36px]"
+                className="px-3 sm:px-4 py-2 text-xs font-bold text-white bg-[#0037B0] hover:bg-[#1D4ED8] disabled:opacity-50 rounded-[8px] transition-colors whitespace-nowrap shrink-0 min-h-[36px]"
               >
-                {isSigningIn ? 'Connecting...' : 'Sign in with Google'}
+                {isSigningIn ? (
+                  'Connecting...'
+                ) : (
+                  <>
+                    Sign in<span className="hidden sm:inline"> with Google</span>
+                  </>
+                )}
               </button>
             )}
           </div>
@@ -854,10 +900,13 @@ export default function App() {
         </div>
       )}
 
-      <main className="flex-1 flex flex-col">
+      <main className="flex-1 min-w-0 flex flex-col">
         {activeTab === 'clipboard' ? (
           <ClipboardView
             isSignedIn={Boolean(session)}
+            session={session}
+            offlineOAuthEnabled={offlineOAuthEnabled}
+            hasMasterKey={hasMasterKey}
             liveText={clipboardSnap.liveText}
             liveDeviceLabel={clipboardSnap.liveDeviceLabel}
             items={clipboardSnap.items}
@@ -922,7 +971,7 @@ export default function App() {
         )}
       </main>
 
-        <footer className="border-t border-slate-200 bg-white px-4 sm:px-6 py-4 pb-20 lg:pb-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+        <footer className="shrink-0 border-t border-slate-200 bg-white px-4 sm:px-6 py-4 pb-24 lg:pb-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
           <span>Data stays in your own Google Drive</span>
           <div className="flex items-center gap-3">
             <a href="/privacy" target="_blank" rel="noopener noreferrer" className="hover:text-slate-800 transition-colors">
@@ -934,6 +983,7 @@ export default function App() {
             </a>
           </div>
         </footer>
+      </div>
       </div>
 
       {/* Mobile PWA Bottom Navigation Bar */}

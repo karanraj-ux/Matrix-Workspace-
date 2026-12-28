@@ -8,7 +8,11 @@ interface BeforeInstallPromptEvent extends Event {
 
 const RELEASES_URL = 'https://github.com/karanraj-ux/Matrix-Workspace-/releases/latest';
 
-export const PWAInstallButton: React.FC = () => {
+interface PWAInstallButtonProps {
+  compact?: boolean;
+}
+
+export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = false }) => {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState(false);
   const [isIOS, setIsIOS] = useState(false);
@@ -63,10 +67,18 @@ export const PWAInstallButton: React.FC = () => {
           setShowIOSGuide(false);
           setShowMenu(true);
         }}
-        className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-700 hover:text-blue-800 transition-colors whitespace-nowrap"
+        title={isInstalled ? 'Desktop apps' : 'Download app'}
+        aria-label={isInstalled ? 'Desktop apps' : 'Download app'}
+        className={
+          compact
+            ? 'inline-flex items-center justify-center gap-1.5 w-9 h-9 md:w-auto md:px-2.5 rounded-[8px] border border-slate-200 bg-white hover:bg-slate-100 text-xs font-medium text-blue-700 transition-colors whitespace-nowrap shrink-0'
+            : 'inline-flex items-center gap-1.5 text-xs font-medium text-blue-700 hover:text-blue-800 transition-colors whitespace-nowrap shrink-0'
+        }
       >
-        <Download className="w-3.5 h-3.5" />
-        <span>{isInstalled ? 'Desktop apps' : 'Download app'}</span>
+        <Download className="w-3.5 h-3.5 shrink-0" />
+        <span className={compact ? 'hidden md:inline' : ''}>
+          {isInstalled ? 'Desktop apps' : 'Download app'}
+        </span>
       </button>
 
       {showMenu && (

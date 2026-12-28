@@ -429,7 +429,9 @@ export class DriveClipboardEngine {
   private consecutivePollErrors = 0;
   private writeTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+  private autoTrashTimer: ReturnType<typeof setInterval> | null = null;
   private historySnapshotTimer: ReturnType<typeof setTimeout> | null = null;
+  private isSweepingExpired = false;
   private isDestroyed = false;
   private isWriting = false;
   private hasPendingWrite = false;
@@ -498,10 +500,12 @@ export class DriveClipboardEngine {
     if (this.pollTimer) clearTimeout(this.pollTimer);
     if (this.writeTimer) clearTimeout(this.writeTimer);
     if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
+    if (this.autoTrashTimer) clearInterval(this.autoTrashTimer);
     if (this.historySnapshotTimer) clearTimeout(this.historySnapshotTimer);
     this.pollTimer = null;
     this.writeTimer = null;
     this.heartbeatTimer = null;
+    this.autoTrashTimer = null;
     this.historySnapshotTimer = null;
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.handleVisibilityChange);
@@ -1356,6 +1360,70 @@ export class DriveClipboardEngine {
     };
     this.emit();
     this.scheduleNextPoll();
+    // Quietly auto-trash expired DriveShield-tagged files once shortly after sign-in and every 30 min
+    if (this.autoTrashTimer) clearInterval(this.autoTrashTimer);
+    setTimeout(() => {
+      void this.runExpiredAutoTrashSweep();
+    }, 6_000);
+    this.autoTrashTimer = setInterval(() => {
+      void this.runExpiredAutoTrashSweep();
+    }, 30 * 60_000);
+  }
+
+  private async runExpiredAutoTrashSweep(): Promise<void> {
+    if (this.isDestroyed || !this.accessToken || this.isSweepingExpired) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    this.isSweepingExpired = true;
+    try {
+      const now = Date.now();
+      // 1. Clean up expired My Devices registry entries (trash Drive file + tombstone)
+      const currentFiles = this.buildSnapshot().deviceFiles;
+      for (const f of currentFiles) {
+        if (typeof f.expiresAt === 'number' && f.expiresAt > 0 && now >= f.expiresAt) {
+          if (f.driveFileId) {
+            await this.authFetch(
+              `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(f.driveFileId)}`,
+              {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ trashed: true }),
+              }
+            ).catch(() => {});
+          }
+          this.deleteDeviceFile(f.id);
+        }
+      }
+
+      // 2. Silently trash Drive files tagged with ds_expires_at in the past (ID + appProperties only — zero filenames read)
+      const q = encodeURIComponent(
+        `trashed = false and (appProperties has { key='ds_source' and value='blind_drop' } or appProperties has { key='ds_source' and value='blind_drop_note' } or appProperties has { key='ds_source' and value='device_inbox' })`
+      );
+      const res = await this.authFetch(
+        `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,appProperties)&pageSize=100`
+      );
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        files?: Array<{ id?: string; appProperties?: Record<string, string> }>;
+      };
+      for (const file of data.files || []) {
+        if (!file?.id) continue;
+        const expRaw = Number(file.appProperties?.ds_expires_at || 0);
+        if (Number.isFinite(expRaw) && expRaw > 0 && now >= expRaw) {
+          await this.authFetch(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}`,
+            {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ trashed: true }),
+            }
+          ).catch(() => {});
+        }
+      }
+    } catch {
+      // Background hygiene only — never surface errors or spinners to the user
+    } finally {
+      this.isSweepingExpired = false;
+    }
   }
 
   private async downloadRegister(fileId: string): Promise<ClipboardDeviceRegister | null> {

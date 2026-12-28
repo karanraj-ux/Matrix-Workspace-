@@ -412,6 +412,11 @@ export class DirectTransferService {
     try { rec.pc.close(); } catch {}
 
     const blob = new Blob(rec.chunks, { type: rec.meta.mimeType });
+    if (rec.meta.fileSize > 0 && blob.size === 0) {
+      this.incomingList.delete(transferId);
+      this.emitIncoming();
+      return;
+    }
     const blobUrl = URL.createObjectURL(blob);
 
     // Attempt smooth automatic save into Downloads; keep Save button ready if browser blocks auto-click

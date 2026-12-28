@@ -221,6 +221,7 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
   const [fileTypePreset, setFileTypePreset] = useState<FileTypePreset>('any');
   const [customExtensions, setCustomExtensions] = useState('');
   const [thankYouMessage, setThankYouMessage] = useState('');
+  const [instructions, setInstructions] = useState('');
   const [isCreating, setIsCreating] = useState(false);
 
   // Privacy-safe upload arrival alerts (counts only — never filenames)
@@ -423,6 +424,7 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
           autoTrashHours: autoTrashHours ? Number(autoTrashHours) : null,
           allowedExtensions: resolvedExtensions.length > 0 ? resolvedExtensions : undefined,
           thankYouMessage: thankYouMessage.trim() || undefined,
+          instructions: instructions.trim() || undefined,
         }),
       });
       const data = await res.json();
@@ -451,6 +453,7 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
         autoTrashHours: data.autoTrashHours ?? null,
         allowedExtensions: Array.isArray(data.allowedExtensions) ? data.allowedExtensions : [],
         thankYouMessage: typeof data.thankYouMessage === 'string' ? data.thankYouMessage : '',
+        instructions: typeof data.instructions === 'string' ? data.instructions : '',
       };
 
       const updatedRegistry = await addLinkToRegistry(session.accessToken, record);
@@ -461,6 +464,7 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
       setFileTypePreset('any');
       setCustomExtensions('');
       setThankYouMessage('');
+      setInstructions('');
 
       if (!data.isOfflineCapable) {
         setWarning(
@@ -893,6 +897,21 @@ export const DropLinksView: React.FC<DropLinksViewProps> = ({
                 className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[40px]"
               />
             </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="owner-instructions" className="text-xs font-medium text-slate-700 block">
+              Instructions for senders (optional)
+            </label>
+            <input
+              id="owner-instructions"
+              type="text"
+              value={instructions}
+              onChange={e => setInstructions(e.target.value)}
+              maxLength={240}
+              placeholder="e.g., Upload your final PDF named RollNo_Project.pdf before 6 PM."
+              className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 min-h-[40px]"
+            />
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-4 pt-1">

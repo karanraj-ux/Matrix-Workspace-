@@ -14,7 +14,8 @@ import {
   ArrowUpLeft,
   X,
 } from 'lucide-react';
-import type { ClipboardItem, SyncStatusState } from '../types/app';
+import type { ClipboardItem, GoogleAccountSession, SyncStatusState } from '../types/app';
+import { TeamSpacesView } from './TeamSpacesView';
 import {
   classifyContent,
   getSafeExternalUrl,
@@ -31,6 +32,9 @@ const AUTO_SYNC_FOCUS_KEY = 'ds_auto_sync_focus_v1';
 
 interface ClipboardViewProps {
   isSignedIn: boolean;
+  session?: GoogleAccountSession | null;
+  offlineOAuthEnabled?: boolean;
+  hasMasterKey?: boolean;
   liveText: string;
   liveDeviceLabel: string;
   items: ClipboardItem[];
@@ -189,6 +193,9 @@ const ClipboardImageCard: React.FC<ClipboardImageCardProps> = ({
 
 export const ClipboardView: React.FC<ClipboardViewProps> = ({
   isSignedIn,
+  session = null,
+  offlineOAuthEnabled = false,
+  hasMasterKey = true,
   liveText,
   liveDeviceLabel,
   items,
@@ -220,6 +227,7 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
     }
   });
   const [isUploadingImage, setIsUploadingImage] = useState(false);
+  const [spaceTab, setSpaceTab] = useState<'personal' | 'team'>('personal');
   const [listTab, setListTab] = useState<'history' | 'pinned'>('history');
   const [searchQuery, setSearchQuery] = useState('');
   const [filterKind, setFilterKind] = useState<'all' | 'text' | 'url' | 'code' | 'image'>('all');
@@ -647,7 +655,52 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
   })();
 
   return (
-    <div className="max-w-4xl mx-auto w-full px-4 sm:px-6 py-6 sm:py-8 space-y-8">
+    <div className="max-w-4xl mx-auto w-full px-4 sm:px-6 py-6 sm:py-8 space-y-6">
+      {/* Personal vs Team Spaces Sub-Tab */}
+      <div className="flex items-center justify-between gap-3 flex-wrap">
+        <div
+          role="tablist"
+          aria-label="Clipboard scope"
+          className="inline-flex p-1 rounded-xl bg-slate-100 border border-slate-200"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={spaceTab === 'personal'}
+            onClick={() => setSpaceTab('personal')}
+            className={`px-3.5 py-1.5 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap min-h-[34px] ${
+              spaceTab === 'personal'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Personal
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={spaceTab === 'team'}
+            onClick={() => setSpaceTab('team')}
+            className={`px-3.5 py-1.5 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap min-h-[34px] ${
+              spaceTab === 'team'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Team Spaces
+          </button>
+        </div>
+      </div>
+
+      {spaceTab === 'team' ? (
+        <TeamSpacesView
+          session={session}
+          offlineOAuthEnabled={offlineOAuthEnabled}
+          hasMasterKey={hasMasterKey}
+          onSignIn={onSignIn}
+        />
+      ) : (
+        <>
       {/* Page Intro + Unboxed Sync Status */}
       <section className="space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
@@ -1242,6 +1295,8 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
           </div>
         )}
       </section>
+        </>
+      )}
     </div>
   );
 };

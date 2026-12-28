@@ -8,6 +8,9 @@ import dropSessionHandler from './api/drop/session.js';
 import dropNoteHandler from './api/drop/note.js';
 import authExchangeHandler from './api/auth/exchange.js';
 import authRefreshHandler from './api/auth/refresh.js';
+import spaceCreateHandler from './api/space/create.js';
+import spaceSyncHandler from './api/space/sync.js';
+import spaceFileHandler from './api/space/file.js';
 import { checkRateLimit, isAllowedCallerOrigin } from './lib/dropProtocol.js';
 
 const DRIVE_FILE_ID_RE = /^[a-zA-Z0-9_-]{10,128}$/;
@@ -103,6 +106,9 @@ async function startServer() {
   app.post('/api/drop/meta', (req, res) => dropMetaHandler(req, res));
   app.post('/api/drop/session', (req, res) => dropSessionHandler(req, res));
   app.post('/api/drop/note', (req, res) => dropNoteHandler(req, res));
+  app.post('/api/space/create', (req, res) => spaceCreateHandler(req, res));
+  app.post('/api/space/sync', (req, res) => spaceSyncHandler(req, res));
+  app.post('/api/space/file', (req, res) => spaceFileHandler(req, res));
 
   // Standalone public legal pages for OAuth Branding & verification
   const publicDir =

@@ -6,6 +6,7 @@ import {
   isValidDriveId,
   normalizeAllowedExtensions,
   sanitizeFilename,
+  sanitizeInstructions,
   sanitizeThankYouMessage,
   sealCapability,
 } from '../../lib/dropProtocol.js';
@@ -37,6 +38,7 @@ export default async function handler(req: any, res: any) {
       autoTrashHours,
       allowedExtensions,
       thankYouMessage,
+      instructions,
     } = body;
 
     if (!isValidDriveId(folderId)) {
@@ -119,6 +121,7 @@ export default async function handler(req: any, res: any) {
 
     const safeAllowedExtensions = normalizeAllowedExtensions(allowedExtensions);
     const safeThankYouMessage = sanitizeThankYouMessage(thankYouMessage);
+    const safeInstructions = sanitizeInstructions(instructions);
 
     const id = 'dl_' + crypto.randomBytes(8).toString('hex');
     const cleanLabel = sanitizeFilename(label || folderMeta.name || 'Blind Drop', 'Blind Drop').slice(0, 80);
@@ -148,6 +151,7 @@ export default async function handler(req: any, res: any) {
       autoTrashHours: safeAutoTrashHours,
       allowedExtensions: safeAllowedExtensions.length > 0 ? safeAllowedExtensions : undefined,
       thankYouMessage: safeThankYouMessage || undefined,
+      instructions: safeInstructions || undefined,
     });
 
     return res.status(200).json({
@@ -172,6 +176,7 @@ export default async function handler(req: any, res: any) {
       autoTrashHours: safeAutoTrashHours,
       allowedExtensions: safeAllowedExtensions,
       thankYouMessage: safeThankYouMessage,
+      instructions: safeInstructions,
     });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to create drop link' });

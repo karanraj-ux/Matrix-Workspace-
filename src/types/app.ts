@@ -131,6 +131,8 @@ export interface DropLinkRecord {
   allowedExtensions?: string[];
   /** Optional custom confirmation message displayed after upload or note */
   thankYouMessage?: string;
+  /** Optional short owner instructions shown above the upload zone */
+  instructions?: string;
 }
 
 export interface DropLinkRegistry {
@@ -168,4 +170,51 @@ export interface UploadProgressState {
 export interface DriveFolderOption {
   id: string;
   name: string;
+}
+
+// ---------------------------------------------------------------------------
+// Shared Team Clipboard Spaces (Option A: Shared Drive Folder, Option B: Passcode Link)
+// ---------------------------------------------------------------------------
+
+export interface SharedSpaceFileItem {
+  id: string;
+  driveFileId: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  uploadedBy: string;
+  createdAt: number;
+  deleted?: boolean;
+  hlc: HlcTimestamp;
+}
+
+export interface TeamSpaceRecord {
+  id: string;
+  label: string;
+  mode: 'folder' | 'link';
+  /** Option B access role: 'edit' (default) or 'view' (read & download only) */
+  role?: 'edit' | 'view';
+  /** Option A: shared Google Drive folder ID */
+  folderId?: string;
+  /** Option B: sealed share token (owner or guest) */
+  token?: string;
+  hasPasscode?: boolean;
+  expiresAt?: number | null;
+  createdAt: number;
+  updatedAt?: number;
+  deleted?: boolean;
+  isOfflineCapable?: boolean;
+}
+
+export interface SharedSpaceStateDoc {
+  schemaVersion: 1;
+  label: string;
+  liveText: string;
+  liveHlc: HlcTimestamp;
+  liveUpdatedBy: string;
+  items: Record<string, ClipboardItem>;
+  history: Record<string, ClipboardItem>;
+  files: Record<string, SharedSpaceFileItem>;
+  revoked?: boolean;
+  updatedAt: number;
 }

@@ -74,6 +74,7 @@ export default async function handler(req: any, res: any) {
       autoTrashHours: cap.autoTrashHours ?? null,
       allowedExtensions: Array.isArray(cap.allowedExtensions) ? cap.allowedExtensions : [],
       thankYouMessage: typeof cap.thankYouMessage === 'string' ? cap.thankYouMessage : '',
+      instructions: typeof cap.instructions === 'string' ? cap.instructions : '',
       usage: usage || null,
       challenge,
     });

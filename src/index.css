@@ -205,3 +205,44 @@ html.theme-oled input::placeholder,
 html.theme-oled textarea::placeholder {
   color: #6e6e73 !important;
 }
+
+html.theme-oled .bg-blue-50 {
+  background-color: rgba(47, 124, 246, 0.14) !important;
+}
+html.theme-oled .text-blue-900 {
+  color: #bfdbfe !important;
+}
+html.theme-oled .border-blue-200 {
+  border-color: rgba(96, 165, 250, 0.28) !important;
+}
+
+html.theme-oled .bg-amber-50 {
+  background-color: rgba(245, 158, 11, 0.12) !important;
+}
+html.theme-oled .text-amber-900,
+html.theme-oled .text-amber-800 {
+  color: #fde68a !important;
+}
+html.theme-oled .border-amber-200 {
+  border-color: rgba(251, 191, 36, 0.28) !important;
+}
+
+html.theme-oled .bg-emerald-50 {
+  background-color: rgba(16, 185, 129, 0.12) !important;
+}
+html.theme-oled .text-emerald-800 {
+  color: #6ee7b7 !important;
+}
+html.theme-oled .border-emerald-200 {
+  border-color: rgba(52, 211, 153, 0.28) !important;
+}
+
+html.theme-oled .bg-red-50 {
+  background-color: rgba(239, 68, 68, 0.12) !important;
+}
+html.theme-oled .text-red-700 {
+  color: #fca5a5 !important;
+}
+html.theme-oled .border-red-200 {
+  border-color: rgba(248, 113, 113, 0.28) !important;
+}

@@ -131,7 +131,7 @@ function streamPutWithXhr(
   offset: number,
   totalSize: number,
   onProgress: (loadedBytes: number, speedBps: number, etaSeconds: number | null) => void
-): Promise<{ ok: boolean; status: number; fileId?: string; aborted?: boolean }> {
+): Promise<{ ok: boolean; status: number; fileId?: string; uploadedSize?: number; aborted?: boolean }> {
   return new Promise(resolve => {
     const xhr = new XMLHttpRequest();
     currentXhr = xhr;
@@ -176,14 +176,18 @@ function streamPutWithXhr(
     xhr.onload = () => {
       currentXhr = null;
       let fileId: string | undefined;
+      let uploadedSize: number | undefined;
       if (xhr.status === 200 || xhr.status === 201) {
         try {
           const json = JSON.parse(xhr.responseText);
           fileId = json?.id;
+          if (json?.size !== undefined && Number.isFinite(Number(json.size))) {
+            uploadedSize = Number(json.size);
+          }
         } catch {
           // ignore
         }
-        resolve({ ok: true, status: xhr.status, fileId });
+        resolve({ ok: true, status: xhr.status, fileId, uploadedSize });
       } else {
         resolve({ ok: false, status: xhr.status });
       }
@@ -335,6 +339,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
           speedBps: avgFinalSpeed,
           chunkBytes: totalSize,
           fileId: streamRes.fileId,
+          uploadedSize: streamRes.uploadedSize,
         });
         return;
       }
@@ -398,9 +403,13 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
 
         if (res.status === 200 || res.status === 201) {
           let fileId: string | undefined;
+          let uploadedSize: number | undefined;
           try {
             const json = await res.json();
             fileId = json?.id;
+            if (json?.size !== undefined && Number.isFinite(Number(json.size))) {
+              uploadedSize = Number(json.size);
+            }
           } catch {
             // ignore
           }
@@ -410,6 +419,7 @@ self.onmessage = async (event: MessageEvent<WorkerCommand>) => {
             speedBps: smoothedSpeed,
             chunkBytes: chunkSize,
             fileId,
+            uploadedSize,
           });
           return;
         }

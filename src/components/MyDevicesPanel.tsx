@@ -166,6 +166,10 @@ async function uploadDirectMultipart(
   if (typeof expiresAt === 'number' && expiresAt > 0) {
     appProperties.ds_expires_at = String(Math.floor(expiresAt));
   }
+  const fileBytes = await file.arrayBuffer();
+  if (file.size > 0 && fileBytes.byteLength === 0) {
+    throw new Error(`Could not read bytes for "${file.name}". Please choose the file again.`);
+  }
   const metadata = JSON.stringify({
     name: file.name,
     parents: [folderId],
@@ -175,8 +179,8 @@ async function uploadDirectMultipart(
   const body = new Blob(
     [
       `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n`,
-      `--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`,
-      file,
+      `--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`,
+      fileBytes,
       `\r\n--${boundary}--`,
     ],
     { type: `multipart/related; boundary=${boundary}` }
@@ -203,10 +207,18 @@ async function uploadDirectMultipart(
         : `Upload failed (${res.status}): ${errText.slice(0, 120)}`
     );
   }
-  const data = (await res.json()) as { id?: string };
+  const data = (await res.json()) as { id?: string; size?: string | number };
   if (!data.id) throw new Error('Google Drive did not return a file ID.');
+  const uploadedSize = data.size !== undefined ? Number(data.size) : fileBytes.byteLength;
+  if (file.size > 0 && Number.isFinite(uploadedSize) && uploadedSize === 0) {
+    await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(data.id)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${accessToken}` },
+    }).catch(() => {});
+    throw new Error(`Upload of "${file.name}" arrived empty (0 bytes) in Google Drive. Please try again.`);
+  }
   const elapsedSec = Math.max(0.05, (performance.now() - start) / 1000);
-  return { id: data.id, speedBps: file.size / elapsedSec };
+  return { id: data.id, speedBps: fileBytes.byteLength / elapsedSec };
 }
 
 export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
@@ -402,6 +414,24 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
         worker.terminate();
         await removeJournalEntry(journalKey);
         const driveFileId = typeof msg.fileId === 'string' ? msg.fileId : '';
+        const reportedSize =
+          typeof msg.uploadedSize === 'number' && Number.isFinite(msg.uploadedSize)
+            ? msg.uploadedSize
+            : undefined;
+        if (driveFileId && file.size > 0 && reportedSize === 0) {
+          await deleteFromDrive(driveFileId).catch(() => {});
+          patchTask(taskId, t => ({
+            ...t,
+            worker: null,
+            state: {
+              ...t.state,
+              status: 'error',
+              message: `Upload of "${file.name}" arrived empty (0 bytes) in Google Drive. Please try again.`,
+            },
+          }));
+          pumpQueue();
+          return;
+        }
         patchTask(taskId, t => ({
           ...t,
           worker: null,
@@ -419,7 +449,7 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
           onAddDeviceFile({
             driveFileId,
             name: file.name,
-            size: file.size,
+            size: reportedSize && reportedSize > 0 ? reportedSize : file.size,
             mimeType: file.type || 'application/octet-stream',
             folderId,
             autoDeleteAfterDownload: autoDelete,
@@ -756,8 +786,9 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
     setError(null);
     setNotice(null);
 
-    const canStreamToDisk = typeof window.showSaveFilePicker === 'function';
-    if (!canStreamToDisk && file.size > LARGE_BLOB_THRESHOLD) {
+    const shouldStreamLargeToDisk =
+      file.size > LARGE_BLOB_THRESHOLD && typeof window.showSaveFilePicker === 'function';
+    if (file.size > LARGE_BLOB_THRESHOLD && !shouldStreamLargeToDisk) {
       setNotice(
         `This file is ${formatBytes(file.size)}. For best reliability on this browser, tap "Open in Drive" to download it directly without using browser memory.`
       );
@@ -771,10 +802,11 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
         file.driveFileId
       )}?alt=media`;
 
-      if (canStreamToDisk && window.showSaveFilePicker) {
+      if (shouldStreamLargeToDisk && window.showSaveFilePicker) {
         const handle = await window.showSaveFilePicker({ suggestedName: file.name });
         const res = await fetch(url, {
           headers: { Authorization: `Bearer ${session.accessToken}` },
+          cache: 'no-store',
         });
         if (!res.ok || !res.body) {
           throw new Error(
@@ -790,7 +822,7 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
           while (true) {
             const { done, value } = await reader.read();
             if (done) break;
-            if (value) {
+            if (value && value.byteLength > 0) {
               await writable.write(value);
               received += value.byteLength;
               if (file.size > 0) {
@@ -798,23 +830,69 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
               }
             }
           }
+          if (file.size > 0 && received === 0) {
+            throw new Error(
+              `Downloaded file "${file.name}" is empty (0 bytes) — the original upload may be empty in Google Drive.`
+            );
+          }
+          if (file.size > 0 && received < file.size) {
+            throw new Error(
+              `Download of "${file.name}" was incomplete (${formatBytes(received)} of ${formatBytes(file.size)}). Please try again.`
+            );
+          }
           await writable.close();
         } catch (streamErr) {
           await writable.abort().catch(() => {});
           throw streamErr;
         }
       } else {
+        // Fetch and verify full bytes in memory first so we never save a 0-byte placeholder to disk
         const res = await fetch(url, {
           headers: { Authorization: `Bearer ${session.accessToken}` },
+          cache: 'no-store',
         });
         if (!res.ok) {
           throw new Error(
             res.status === 404
               ? 'This file is no longer in your Google Drive.'
+              : res.status === 401
+              ? 'Your Google session expired. Sign in again to download.'
               : `Download failed (${res.status})`
           );
         }
-        const blob = await res.blob();
+        const totalExpected = Number(res.headers.get('content-length') || file.size || 0);
+        let blob: Blob;
+        if (res.body && totalExpected > 0) {
+          const reader = res.body.getReader();
+          const chunks: BlobPart[] = [];
+          let received = 0;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              chunks.push(value);
+              received += value.byteLength;
+              setDownloadProgress(Math.min(99, Math.round((received / totalExpected) * 100)));
+            }
+          }
+          blob = new Blob(chunks, {
+            type: res.headers.get('content-type') || file.mimeType || 'application/octet-stream',
+          });
+        } else {
+          blob = await res.blob();
+        }
+
+        if (file.size > 0 && blob.size === 0) {
+          throw new Error(
+            `Downloaded file "${file.name}" is empty (0 bytes) — the original file in Google Drive may be empty or incomplete.`
+          );
+        }
+        if (file.size > 0 && blob.size < file.size) {
+          throw new Error(
+            `Download of "${file.name}" was incomplete (${formatBytes(blob.size)} of ${formatBytes(file.size)}). Please try again.`
+          );
+        }
+
         const blobUrl = URL.createObjectURL(blob);
         const anchor = document.createElement('a');
         anchor.href = blobUrl;
@@ -822,7 +900,7 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
         document.body.appendChild(anchor);
         anchor.click();
         anchor.remove();
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
         setDownloadProgress(100);
       }
 
@@ -994,7 +1072,24 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
         </div>
 
         {tasks.length > 0 && (
-          <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+          <div className="space-y-2">
+            {tasks.length > 1 && (
+              <div className="flex items-center justify-between gap-2 text-xs text-slate-600 px-1 tabular-nums">
+                <span>
+                  {tasks.filter(t => t.state.status === 'completed').length} of {tasks.length} completed
+                </span>
+                {tasks.some(t => t.state.status === 'completed') && (
+                  <button
+                    type="button"
+                    onClick={() => syncTasks(prev => prev.filter(t => t.state.status !== 'completed'))}
+                    className="font-medium text-blue-700 hover:text-blue-800 transition-colors"
+                  >
+                    Clear completed
+                  </button>
+                )}
+              </div>
+            )}
+            <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
             {tasks.map(task => {
               const { state } = task;
               const pct =
@@ -1141,6 +1236,7 @@ export const MyDevicesPanel: React.FC<MyDevicesPanelProps> = ({
                 </div>
               );
             })}
+            </div>
           </div>
         )}
       </div>

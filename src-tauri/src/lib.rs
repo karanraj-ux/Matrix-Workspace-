@@ -101,12 +101,14 @@ fn apply_perch_geometry(window: &WebviewWindow, state: &PerchState) -> Result<()
     let (w, h) = match (state.edge, state.expanded) {
         (PerchEdge::Top | PerchEdge::Bottom, false) => (248.0, 42.0),
         (PerchEdge::Left | PerchEdge::Right, false) => (44.0, 220.0),
-        (PerchEdge::Top | PerchEdge::Bottom, true) => {
-            (720.0_f64.min(screen_w - 32.0), 480.0_f64.min(screen_h - 64.0))
-        }
-        (PerchEdge::Left | PerchEdge::Right, true) => {
-            (368.0_f64.min(screen_w - 32.0), 720.0_f64.min(screen_h - 64.0))
-        }
+        (PerchEdge::Top | PerchEdge::Bottom, true) => (
+            820.0_f64.min((screen_w - 32.0).max(320.0)),
+            560.0_f64.min((screen_h - 64.0).max(320.0)),
+        ),
+        (PerchEdge::Left | PerchEdge::Right, true) => (
+            420.0_f64.min((screen_w - 32.0).max(320.0)),
+            740.0_f64.min((screen_h - 64.0).max(320.0)),
+        ),
     };
 
     let (x, y) = match state.edge {

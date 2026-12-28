@@ -39,6 +39,7 @@ interface PublicDropMeta {
   autoTrashHours?: number | null;
   allowedExtensions?: string[];
   thankYouMessage?: string;
+  instructions?: string;
   usage?: { count: number; totalBytes: number } | null;
   challenge: {
     nonce: string;
@@ -46,6 +47,13 @@ interface PublicDropMeta {
     ts: number;
     sig: string;
   };
+}
+
+interface DropQueueEntry {
+  id: string;
+  file: File;
+  status: 'queued' | 'active' | 'completed' | 'deduplicated' | 'error';
+  message?: string;
 }
 
 interface PublicDropViewProps {
@@ -92,6 +100,55 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
   const activeFileRef = useRef<File | null>(null);
   const activeSessionRef = useRef<{ uri: string; journalKey: string; fingerprint: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [queue, setQueue] = useState<DropQueueEntry[]>([]);
+  const queueRef = useRef<DropQueueEntry[]>([]);
+  const isAdvancingQueueRef = useRef(false);
+
+  const updateQueue = (updater: (prev: DropQueueEntry[]) => DropQueueEntry[]) => {
+    const next = updater(queueRef.current);
+    queueRef.current = next;
+    setQueue(next);
+  };
+
+  const enqueueFiles = (fileList: FileList | File[]) => {
+    const incoming = Array.from(fileList).filter(Boolean);
+    if (incoming.length === 0) return;
+    const entries: DropQueueEntry[] = incoming.map(file => ({
+      id: 'dq_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7),
+      file,
+      status: 'queued',
+    }));
+    const hasActive = queueRef.current.some(e => e.status === 'active');
+    updateQueue(prev => [...prev, ...entries]);
+    if (!hasActive && !isAdvancingQueueRef.current) {
+      const first = entries[0];
+      if (first) {
+        isAdvancingQueueRef.current = true;
+        updateQueue(prev => prev.map(e => (e.id === first.id ? { ...e, status: 'active' } : e)));
+        void startFileUpload(first.file, first.id).finally(() => {
+          isAdvancingQueueRef.current = false;
+        });
+      }
+    }
+  };
+
+  const finishQueueItemAndAdvance = (
+    queueId: string | undefined,
+    finalStatus: 'completed' | 'deduplicated' | 'error',
+    message?: string
+  ) => {
+    if (!queueId) return;
+    updateQueue(prev =>
+      prev.map(e => (e.id === queueId ? { ...e, status: finalStatus, message } : e))
+    );
+    const nextItem = queueRef.current.find(e => e.status === 'queued');
+    if (nextItem) {
+      updateQueue(prev => prev.map(e => (e.id === nextItem.id ? { ...e, status: 'active' } : e)));
+      setTimeout(() => {
+        void startFileUpload(nextItem.file, nextItem.id);
+      }, 250);
+    }
+  };
 
   const fetchMeta = async (): Promise<PublicDropMeta | null> => {
     const res = await fetch(apiUrl('/api/drop/meta'), {
@@ -142,25 +199,24 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
     return workerRef.current;
   };
 
-  const startFileUpload = async (file: File) => {
+  const startFileUpload = async (file: File, queueId?: string) => {
     if (!meta) return;
     if (file.size === 0) {
-      setUpload(prev => ({
-        ...prev,
-        status: 'error',
-        fileName: file.name,
-        message: 'Empty files cannot be uploaded.',
-      }));
+      const msg = 'Empty files cannot be uploaded.';
+      setUpload(prev => ({ ...prev, status: 'error', fileName: file.name, message: msg }));
+      finishQueueItemAndAdvance(queueId, 'error', msg);
       return;
     }
     if (file.size > meta.maxBytes) {
+      const msg = `File exceeds the ${formatBytes(meta.maxBytes)} limit for this link.`;
       setUpload(prev => ({
         ...prev,
         status: 'error',
         fileName: file.name,
         fileSize: file.size,
-        message: `File exceeds the ${formatBytes(meta.maxBytes)} limit for this link.`,
+        message: msg,
       }));
+      finishQueueItemAndAdvance(queueId, 'error', msg);
       return;
     }
 
@@ -170,33 +226,29 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
       const ext = dotIdx > 0 && dotIdx < base.length - 1 ? base.slice(dotIdx + 1).toLowerCase() : '';
       if (!ext || !meta.allowedExtensions.includes(ext)) {
         const listLabel = meta.allowedExtensions.map(item => `.${item}`).join(', ');
+        const msg = `Only ${listLabel} files are allowed on this link.`;
         setUpload(prev => ({
           ...prev,
           status: 'error',
           fileName: file.name,
           fileSize: file.size,
-          message: `Only ${listLabel} files are allowed on this link.`,
+          message: msg,
         }));
+        finishQueueItemAndAdvance(queueId, 'error', msg);
         return;
       }
     }
 
     if (meta.requiresPasscode && !passcode.trim()) {
-      setUpload(prev => ({
-        ...prev,
-        status: 'error',
-        fileName: file.name,
-        message: 'Enter the link passcode above before uploading.',
-      }));
+      const msg = 'Enter the link passcode above before uploading.';
+      setUpload(prev => ({ ...prev, status: 'error', fileName: file.name, message: msg }));
+      if (queueId) updateQueue(prev => prev.map(e => (e.id === queueId ? { ...e, status: 'queued', message: msg } : e)));
       return;
     }
     if (meta.requireSenderName && !senderName.trim()) {
-      setUpload(prev => ({
-        ...prev,
-        status: 'error',
-        fileName: file.name,
-        message: 'Enter your name above so files are labeled properly.',
-      }));
+      const msg = 'Enter your name above so files are labeled properly.';
+      setUpload(prev => ({ ...prev, status: 'error', fileName: file.name, message: msg }));
+      if (queueId) updateQueue(prev => prev.map(e => (e.id === queueId ? { ...e, status: 'queued', message: msg } : e)));
       return;
     }
 
@@ -245,11 +297,13 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
       preHeaderHex = fp.headerHex;
       preFingerprint = fp.fingerprint;
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Link is no longer available.';
       setUpload(prev => ({
         ...prev,
         status: 'error',
-        message: err instanceof Error ? err.message : 'Link is no longer available.',
+        message: msg,
       }));
+      finishQueueItemAndAdvance(queueId, 'error', msg);
       return;
     }
 
@@ -329,6 +383,7 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
               fileId: data.fileId,
               sha256: fingerprint.slice(0, 16),
             });
+            finishQueueItemAndAdvance(queueId, 'deduplicated', 'Already received');
             return;
           }
 
@@ -358,11 +413,13 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
             initialChunkBytes,
           });
         } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Session initialization failed.';
           setUpload(prev => ({
             ...prev,
             status: 'error',
-            message: err instanceof Error ? err.message : 'Session initialization failed.',
+            message: msg,
           }));
+          finishQueueItemAndAdvance(queueId, 'error', msg);
         }
         return;
       }
@@ -409,7 +466,7 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
           await removeJournalEntry(activeSessionRef.current.journalKey);
           activeSessionRef.current = null;
         }
-        startFileUpload(file);
+        startFileUpload(file, queueId);
         return;
       }
 
@@ -430,16 +487,19 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
           fileId: msg.fileId,
           message: undefined,
         }));
+        finishQueueItemAndAdvance(queueId, 'completed');
         return;
       }
 
       if (msg.type === 'error') {
+        const errText = msg.error || 'Upload failed.';
         setUpload(prev => ({
           ...prev,
           status: 'error',
           uploadedBytes: msg.uploadedBytes ?? prev.uploadedBytes,
-          message: msg.error || 'Upload failed.',
+          message: errText,
         }));
+        finishQueueItemAndAdvance(queueId, 'error', errText);
       }
     };
 
@@ -578,6 +638,11 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
                   : ''}
                 {' · You cannot view other files'}
               </p>
+              {meta.instructions && (
+                <p className="text-sm text-slate-800 bg-blue-50/70 border border-blue-100 rounded-lg px-3.5 py-2.5 leading-relaxed">
+                  {meta.instructions}
+                </p>
+              )}
             </div>
 
             {(meta.requiresPasscode || meta.requireSenderName || meta.autoSubfolder || meta.askSenderNote) && (
@@ -661,8 +726,7 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
               onDrop={e => {
                 e.preventDefault();
                 setIsDragging(false);
-                const dropped = e.dataTransfer.files?.[0];
-                if (dropped) startFileUpload(dropped);
+                if (e.dataTransfer.files?.length) enqueueFiles(e.dataTransfer.files);
               }}
               className={`bg-white border-2 border-dashed rounded-xl p-8 sm:p-10 text-center transition-colors ${
                 isDragging ? 'border-blue-700 bg-blue-50/40' : 'border-slate-300'
@@ -671,6 +735,7 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
               <input
                 ref={fileInputRef}
                 type="file"
+                multiple
                 accept={
                   Array.isArray(meta.allowedExtensions) && meta.allowedExtensions.length > 0
                     ? meta.allowedExtensions.map(ext => `.${ext}`).join(',')
@@ -678,8 +743,7 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
                 }
                 className="hidden"
                 onChange={e => {
-                  const chosen = e.target.files?.[0];
-                  if (chosen) startFileUpload(chosen);
+                  if (e.target.files?.length) enqueueFiles(e.target.files);
                   e.target.value = '';
                 }}
               />
@@ -689,7 +753,7 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
                   <FileUp className="w-8 h-8 text-slate-400 mx-auto" />
                   <div className="space-y-1">
                     <p className="text-sm font-medium text-slate-900">
-                      Drop a file here, or choose from your device
+                      Drop one or more files here, or choose from your device
                     </p>
                     <p className="text-xs text-slate-500">
                       Streams directly into the owner's Google Drive with automatic resume.
@@ -699,7 +763,7 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
                     onClick={() => fileInputRef.current?.click()}
                     className="px-5 py-2.5 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors min-h-[44px]"
                   >
-                    Choose file
+                    Choose files
                   </button>
                 </div>
               )}
@@ -791,25 +855,28 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
                       </p>
                     )}
                   </div>
-                  <button
-                    onClick={() => {
-                      activeFileRef.current = null;
-                      activeSessionRef.current = null;
-                      setUpload({
-                        status: 'idle',
-                        fileName: '',
-                        fileSize: 0,
-                        uploadedBytes: 0,
-                        speedBps: 0,
-                        chunkBytes: 8 * 1024 * 1024,
-                        etaSeconds: null,
-                      });
-                    }}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg min-h-[40px]"
-                  >
-                    <RotateCcw className="w-4 h-4" />
-                    <span>Send another file</span>
-                  </button>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      onClick={() => {
+                        activeFileRef.current = null;
+                        activeSessionRef.current = null;
+                        updateQueue(() => []);
+                        setUpload({
+                          status: 'idle',
+                          fileName: '',
+                          fileSize: 0,
+                          uploadedBytes: 0,
+                          speedBps: 0,
+                          chunkBytes: 8 * 1024 * 1024,
+                          etaSeconds: null,
+                        });
+                      }}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg min-h-[40px]"
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                      <span>Send more files</span>
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -839,6 +906,48 @@ export const PublicDropView: React.FC<PublicDropViewProps> = ({ token, onGoHome 
                 </div>
               )}
             </div>
+
+            {queue.length > 1 && (
+              <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100">
+                <div className="px-4 py-2.5 flex items-center justify-between text-xs text-slate-600 tabular-nums">
+                  <span className="font-medium text-slate-800">Upload queue</span>
+                  <span>
+                    {queue.filter(q => q.status === 'completed' || q.status === 'deduplicated').length} of {queue.length} done
+                  </span>
+                </div>
+                {queue.map(item => (
+                  <div key={item.id} className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs">
+                    <span className="truncate text-slate-800 min-w-0">
+                      {item.file.name}
+                      <span className="ml-2 text-slate-400 font-mono tabular-nums">
+                        {formatBytes(item.file.size)}
+                      </span>
+                    </span>
+                    <span
+                      className={`shrink-0 font-medium ${
+                        item.status === 'completed' || item.status === 'deduplicated'
+                          ? 'text-emerald-700'
+                          : item.status === 'error'
+                          ? 'text-red-700'
+                          : item.status === 'active'
+                          ? 'text-blue-700'
+                          : 'text-slate-500'
+                      }`}
+                    >
+                      {item.status === 'completed'
+                        ? 'Done'
+                        : item.status === 'deduplicated'
+                        ? 'Already sent'
+                        : item.status === 'active'
+                        ? 'Uploading'
+                        : item.status === 'error'
+                        ? 'Failed'
+                        : 'Queued'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {/* Optional Quick Text / Link Note */}
             {meta.allowText && (

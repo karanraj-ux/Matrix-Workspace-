@@ -56,6 +56,8 @@ export interface SealedCapabilityPayload {
   allowedExtensions?: string[];
   /** Optional plain-text thank-you message shown after upload/note completes */
   thankYouMessage?: string;
+  /** Optional plain-text instructions line shown above the drop zone */
+  instructions?: string;
 }
 
 export function isPersistentKeyConfigured(): boolean {
@@ -185,6 +187,15 @@ export function isAllowedFilenameExtension(
 }
 
 export function sanitizeThankYouMessage(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .trim()
+    .slice(0, 240);
+}
+
+export function sanitizeInstructions(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   return raw
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ')
